@@ -1,0 +1,11 @@
+# Local service secrets
+.env
+
+# Project-local Python virtual environment
+.venv/
+
+# Python test and coverage artifacts
+.coverage
+.pytest_cache/
+__pycache__/
+*.py[cod]

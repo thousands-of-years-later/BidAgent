@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+from scalar_fastapi import get_scalar_api_reference
+
+from app.api.product import router as product_router
+from app.shared.exceptions import (
+    FileTooLargeError,
+    InvalidPdfError,
+    ObjectStorageUnavailableError,
+    PersistenceError,
+)
+
+
+APPLICATION_TITLE = "BidAgent API"
+APPLICATION_VERSION = "0.1.0"
+SCALAR_ROUTE_PATH = "/scalar"
+
+
+def create_app() -> FastAPI:
+    """创建 FastAPI 应用并注册对外契约。"""
+    app = FastAPI(
+        title=APPLICATION_TITLE,
+        version=APPLICATION_VERSION,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.include_router(product_router, prefix="/api/v1")
+    _register_exception_handlers(app)
+
+    @app.get(SCALAR_ROUTE_PATH, include_in_schema=False)
+    async def scalar_html() -> object:
+        return get_scalar_api_reference(
+            openapi_url=app.openapi_url,
+            title=app.title,
+        )
+
+    return app
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
+    async def invalid_upload_handler(
+        request: Request, error: InvalidPdfError | FileTooLargeError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": str(error)},
+        )
+
+    async def storage_unavailable_handler(
+        request: Request, error: ObjectStorageUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Object storage is temporarily unavailable"},
+        )
+
+    async def persistence_error_handler(
+        request: Request, error: PersistenceError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Document metadata could not be saved"},
+        )
+
+    app.add_exception_handler(InvalidPdfError, invalid_upload_handler)
+    app.add_exception_handler(FileTooLargeError, invalid_upload_handler)
+    app.add_exception_handler(ObjectStorageUnavailableError, storage_unavailable_handler)
+    app.add_exception_handler(PersistenceError, persistence_error_handler)
+
+
+app = create_app()
