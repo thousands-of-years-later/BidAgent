@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -22,6 +23,8 @@ from app.domain.document_ir import (
     DocumentBlockType,
     DocumentIR,
     DocumentPage,
+    DocumentPaginationKind,
+    DocumentSourceLocatorKind,
 )
 from app.domain.ori_document import DocumentFormat, OriDocument
 from app.domain.product_document_scope import (
@@ -77,7 +80,7 @@ def _ir(page_count: int) -> DocumentIR:
                     bbox=None,
                     source=DocumentBlockSource(
                         artifact="content_list.json",
-                        json_pointer=f"/{block_id}",
+                        source_pointer=f"/{block_id}",
                         mineru_page_idx=page_number - 1,
                     ),
                 ),
@@ -88,7 +91,7 @@ def _ir(page_count: int) -> DocumentIR:
                     bbox=None,
                     source=DocumentBlockSource(
                         artifact="content_list.json",
-                        json_pointer=f"/body-{page_number}",
+                        source_pointer=f"/body-{page_number}",
                         mineru_page_idx=page_number - 1,
                     ),
                 ),
@@ -118,7 +121,11 @@ class FakeDocumentRepository:
     async def get_by_id(self, document_id: UUID) -> OriDocument | None:
         return self.document if self.document.id == document_id else None
 
-    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
+    async def update_page_count(
+        self,
+        document_id: UUID,
+        page_count: int | None,
+    ) -> None:
         assert document_id == self.document.id
         self.updated_page_count = page_count
 
@@ -407,3 +414,67 @@ async def test_document_under_ten_pages_goes_directly_to_human_after_full_docume
     assert result.status is ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW
     assert result.machine_decision is ProductScopeDecision.UNKNOWN
     assert len(analyzer.selection_calls) == 1
+
+
+def _structural_ir(title_count: int) -> DocumentIR:
+    pages = tuple(
+        DocumentPage(
+            document_order=index,
+            physical_page_number=None,
+            blocks=(
+                DocumentBlock(
+                    id=f"docx-title-{index}",
+                    type=DocumentBlockType.TITLE,
+                    text=f"DOCX第{index}章",
+                    level=1,
+                    source=DocumentBlockSource(
+                        artifact="word/document.xml",
+                        locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                        source_pointer=f"/w:document/w:body/w:p[{index}]",
+                    ),
+                ),
+            ),
+        )
+        for index in range(1, title_count + 1)
+    )
+    return DocumentIR(
+        schema_version="2.0",
+        document_id="docx",
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=pages,
+    )
+
+
+@pytest.mark.asyncio
+async def test_docx_uses_ten_twenty_then_thirty_structure_windows() -> None:
+    document = replace(
+        _document(),
+        file_name="ECG产品说明书.docx",
+        file_format=DocumentFormat.DOCX,
+        object_key="ori-documents/aa/source.docx",
+    )
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_structural_ir(31))
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=_none_selected,
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW
+    assert document_repository.updated_page_count is None
+    assert [len(candidates) for candidates in analyzer.selection_calls] == [10, 20, 30]
+    assert [stage for stage, _ids, _output in analysis_repository.steps] == [
+        ProductScopeAnalysisStage.DOCUMENT_TITLE,
+        ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
+        ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS,
+        ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS,
+    ]

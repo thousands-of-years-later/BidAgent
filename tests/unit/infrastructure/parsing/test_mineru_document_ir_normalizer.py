@@ -68,7 +68,7 @@ def test_normalize_preserves_titles_index_and_raw_json_mapping() -> None:
         middle_json=middle_json,
     )
 
-    assert document.schema_version == "1.0"
+    assert document.schema_version == "2.0"
     assert document.page_count == 2
     assert document.parser_name == "MinerU"
     assert document.parser_version == "3.4.4"
@@ -83,9 +83,9 @@ def test_normalize_preserves_titles_index_and_raw_json_mapping() -> None:
     index = document.pages[0].blocks[-1]
     assert title.id == "p0001-cl0000"
     assert title.level == 1
-    assert title.source.json_pointer == "/0"
+    assert title.source.source_pointer == "/0"
     assert index.text == "ECG-1000A ........ 12"
-    assert index.source.json_pointer == "/pdf_info/0/para_blocks/0"
+    assert index.source.source_pointer == "/pdf_info/0/para_blocks/0"
 
 
 def test_normalize_rejects_content_with_page_outside_middle_json() -> None:
@@ -145,7 +145,7 @@ def test_normalize_finds_nested_index_block_and_preserves_nested_pointer() -> No
     index = document.pages[0].blocks[0]
     assert index.type is DocumentBlockType.INDEX
     assert index.text == "ECG-A ... 8"
-    assert index.source.json_pointer == "/pdf_info/0/para_blocks/0/blocks/0"
+    assert index.source.source_pointer == "/pdf_info/0/para_blocks/0/blocks/0"
 
 
 def test_normalize_accepts_office_backend_pages_for_docx() -> None:

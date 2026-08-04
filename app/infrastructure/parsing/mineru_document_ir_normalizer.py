@@ -12,7 +12,7 @@ from app.domain.document_ir import (
 )
 
 
-DOCUMENT_IR_SCHEMA_VERSION = "1.0"
+DOCUMENT_IR_SCHEMA_VERSION = "2.0"
 MINERU_PARSER_NAME = "MinerU"
 CONTENT_LIST_ARTIFACT_NAME = "content_list.json"
 MIDDLE_JSON_ARTIFACT_NAME = "middle.json"
@@ -48,6 +48,7 @@ class MinerUDocumentIRNormalizer:
 
         pages = tuple(
             DocumentPage(
+                document_order=page_idx + 1,
                 physical_page_number=page_idx + 1,
                 printed_page_label=self._unique_label(printed_labels[page_idx]),
                 blocks=tuple(blocks_by_page[page_idx]),
@@ -109,7 +110,7 @@ class MinerUDocumentIRNormalizer:
                 bbox=self._parse_bbox(item.get("bbox")),
                 source=DocumentBlockSource(
                     artifact=CONTENT_LIST_ARTIFACT_NAME,
-                    json_pointer=f"/{content_index}",
+                    source_pointer=f"/{content_index}",
                     mineru_page_idx=page_idx,
                 ),
             )
@@ -141,7 +142,7 @@ class MinerUDocumentIRNormalizer:
                         bbox=self._parse_bbox(block.get("bbox")),
                         source=DocumentBlockSource(
                             artifact=MIDDLE_JSON_ARTIFACT_NAME,
-                            json_pointer=json_pointer,
+                            source_pointer=json_pointer,
                             mineru_page_idx=page_idx,
                         ),
                     )

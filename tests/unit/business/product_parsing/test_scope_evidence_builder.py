@@ -25,7 +25,7 @@ def _block(
         bbox=None,
         source=DocumentBlockSource(
             artifact="content_list.json",
-            json_pointer=f"/{block_id}",
+            source_pointer=f"/{block_id}",
             mineru_page_idx=0,
         ),
     )

@@ -78,7 +78,7 @@ async def test_parser_streams_source_and_persists_raw_and_normalized_json() -> N
     assert client.received_file_format is DocumentFormat.PDF
     assert artifacts.middle_json_object_key == f"{prefix}/middle.json"
     assert artifacts.content_list_object_key == f"{prefix}/content_list.json"
-    assert artifacts.document_ir_object_key == f"{prefix}/document_ir-v1.0.json"
+    assert artifacts.document_ir_object_key == f"{prefix}/document_ir-v2.0.json"
     assert artifacts.document_ir.page_count == 1
     assert set(storage.json_objects) == {
         artifacts.middle_json_object_key,
@@ -91,7 +91,7 @@ async def test_parser_streams_source_and_persists_raw_and_normalized_json() -> N
 
 
 @pytest.mark.asyncio
-async def test_parser_forwards_docx_format_to_mineru() -> None:
+async def test_parser_rejects_docx_before_calling_mineru() -> None:
     document_id = uuid4()
     document = OriDocument(
         id=document_id,
@@ -107,9 +107,9 @@ async def test_parser_forwards_docx_format_to_mineru() -> None:
     client = FakeMinerUClient()
     parser = MinerUDocumentParser(storage=storage, client=client)
 
-    artifacts = await parser.parse(document)
+    with pytest.raises(ValueError, match="PDF"):
+        await parser.parse(document)
 
-    assert client.received == storage.source_document
-    assert client.received_file_name == "monitor.docx"
-    assert client.received_file_format is DocumentFormat.DOCX
-    assert artifacts.document_ir.parser_backend == "office"
+    assert client.received == b""
+    assert client.received_file_name == ""
+    assert client.received_file_format is None

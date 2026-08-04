@@ -29,5 +29,9 @@ class OriDocumentRepository(Protocol):
     async def get_by_id(self, document_id: UUID) -> OriDocument | None:
         """按内部文档版本 ID 查询源文档。"""
 
-    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
-        """MinerU 成功解析全文后回填确定的物理页数。"""
+    async def update_page_count(
+        self,
+        document_id: UUID,
+        page_count: int | None,
+    ) -> None:
+        """在存在可靠渲染分页时回填页数，否则清空不可信旧值。"""

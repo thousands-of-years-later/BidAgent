@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from http import HTTPStatus
 
 import httpx
 import pytest
@@ -12,6 +14,39 @@ from app.domain.document_ir import DocumentBlockType
 from app.infrastructure.llm.deepseek_product_scope_analyzer import (
     DeepSeekProductScopeAnalyzer,
 )
+
+
+def _title_response(
+    content: object,
+    *,
+    finish_reason: str = "stop",
+) -> httpx.Response:
+    """构造与 DeepSeek Chat Completions 契约一致的测试响应。"""
+    return httpx.Response(
+        HTTPStatus.OK,
+        json={
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {"content": content},
+                }
+            ]
+        },
+    )
+
+
+def _valid_title_response() -> httpx.Response:
+    """返回一个通过产品范围输出模型校验的响应。"""
+    return _title_response(
+        json.dumps(
+            {
+                "decision": "SINGLE",
+                "products": [{"name": "electrocardiograph", "model": "ECG-1000"}],
+                "evidence_block_ids": ["document-title"],
+                "reason": "The title contains one concrete product model.",
+            }
+        )
+    )
 
 
 @pytest.mark.asyncio
@@ -196,3 +231,170 @@ async def test_candidate_lists_are_batched_without_allowing_cross_batch_ids() ->
         "title-1",
         "title-2",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_response_factory",
+    [
+        lambda: httpx.Response(
+            HTTPStatus.OK,
+            content=b"not-json",
+            headers={"Content-Type": "application/json"},
+        ),
+        lambda: httpx.Response(HTTPStatus.OK, json={"choices": []}),
+        lambda: _title_response(
+            _valid_title_response().json()["choices"][0]["message"]["content"],
+            finish_reason="length",
+        ),
+        lambda: _title_response(""),
+        lambda: _title_response("```json\n{}\n```"),
+        lambda: _title_response(
+            json.dumps(
+                {
+                    "decision": "SINGLE",
+                    "products": [],
+                    "evidence_block_ids": [],
+                    "reason": "The output violates the SINGLE cardinality contract.",
+                }
+            )
+        ),
+    ],
+    ids=[
+        "invalid-http-json",
+        "invalid-response-contract",
+        "truncated-content",
+        "empty-content",
+        "invalid-content-json",
+        "invalid-output-schema",
+    ],
+)
+async def test_response_content_error_is_retried_and_can_recover(
+    invalid_response_factory: Callable[[], httpx.Response],
+) -> None:
+    request_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        if request_count == 1:
+            return invalid_response_factory()
+        return _valid_title_response()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        analyzer = DeepSeekProductScopeAnalyzer(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("test-secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=1,
+            retry_backoff_seconds=0,
+        )
+        output = await analyzer.judge_document_title("ECG-1000")
+
+    assert request_count == 2
+    assert output.decision is ProductScopeDecision.SINGLE
+
+
+@pytest.mark.asyncio
+async def test_persistent_invalid_json_stops_at_the_configured_attempt_limit() -> None:
+    request_count = 0
+    max_retries = 2
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return _title_response("not-json")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        analyzer = DeepSeekProductScopeAnalyzer(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("test-secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=max_retries,
+            retry_backoff_seconds=0,
+        )
+        with pytest.raises(ValueError, match="invalid JSON"):
+            await analyzer.judge_document_title("ECG-1000")
+
+    assert request_count == max_retries + 1
+
+
+@pytest.mark.asyncio
+async def test_transport_and_content_failures_share_one_attempt_limit() -> None:
+    request_count = 0
+    max_retries = 2
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        if request_count == 1:
+            raise httpx.ConnectError("temporary connection failure", request=request)
+        if request_count == 2:
+            return _title_response("not-json")
+        return _valid_title_response()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        analyzer = DeepSeekProductScopeAnalyzer(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("test-secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=max_retries,
+            retry_backoff_seconds=0,
+        )
+        output = await analyzer.judge_document_title("ECG-1000")
+
+    assert request_count == max_retries + 1
+    assert output.decision is ProductScopeDecision.SINGLE
+
+
+@pytest.mark.asyncio
+async def test_retryable_http_status_can_recover() -> None:
+    request_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        if request_count == 1:
+            return httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE)
+        return _valid_title_response()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        analyzer = DeepSeekProductScopeAnalyzer(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("test-secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=1,
+            retry_backoff_seconds=0,
+        )
+        output = await analyzer.judge_document_title("ECG-1000")
+
+    assert request_count == 2
+    assert output.decision is ProductScopeDecision.SINGLE
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_http_status_fails_without_another_request() -> None:
+    request_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx.Response(HTTPStatus.BAD_REQUEST)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        analyzer = DeepSeekProductScopeAnalyzer(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("test-secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=2,
+            retry_backoff_seconds=0,
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await analyzer.judge_document_title("ECG-1000")
+
+    assert request_count == 1

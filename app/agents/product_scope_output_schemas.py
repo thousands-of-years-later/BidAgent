@@ -78,7 +78,8 @@ class EvidenceCandidate(BaseModel):
     block_id: str
     block_type: DocumentBlockType
     text: str
-    physical_page_number: int
+    physical_page_number: int | None = None
+    document_order: int = 1
     level: int | None = None
 
 

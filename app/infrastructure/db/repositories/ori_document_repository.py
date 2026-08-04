@@ -82,7 +82,11 @@ class SqlAlchemyOriDocumentRepository:
             raise PersistenceError("Product document lookup by id failed") from error
         return self._to_domain(model) if model is not None else None
 
-    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
+    async def update_page_count(
+        self,
+        document_id: UUID,
+        page_count: int | None,
+    ) -> None:
         statement = (
             update(OriDocumentModel)
             .where(OriDocumentModel.id == document_id)

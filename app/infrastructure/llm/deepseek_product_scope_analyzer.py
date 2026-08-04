@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from http import HTTPStatus
 from typing import TypeVar
 
 import httpx
@@ -24,11 +25,22 @@ from app.shared.constants import (
     DEFAULT_DEEPSEEK_CHUNK_OVERLAP_CHARACTERS,
     DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
     DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
+    DEFAULT_DEEPSEEK_MAX_RETRIES,
     DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
+    DEFAULT_DEEPSEEK_TIMEOUT_SECONDS,
 )
 
 
-RETRYABLE_LLM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+RETRYABLE_LLM_STATUS_CODES = frozenset(
+    {
+        HTTPStatus.TOO_MANY_REQUESTS,
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        HTTPStatus.BAD_GATEWAY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        HTTPStatus.GATEWAY_TIMEOUT,
+    }
+)
+RETRY_BACKOFF_EXPONENTIAL_BASE = 2
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
@@ -42,8 +54,8 @@ class DeepSeekProductScopeAnalyzer:
         api_key: SecretStr,
         model: str,
         client: httpx.AsyncClient | None = None,
-        timeout_seconds: float = 60.0,
-        max_retries: int = 2,
+        timeout_seconds: float = DEFAULT_DEEPSEEK_TIMEOUT_SECONDS,
+        max_retries: int = DEFAULT_DEEPSEEK_MAX_RETRIES,
         retry_backoff_seconds: float = DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
         max_output_tokens: int = DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
         max_input_characters: int = DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
@@ -210,6 +222,7 @@ class DeepSeekProductScopeAnalyzer:
         user_prompt: str,
         output_type: type[ModelT],
     ) -> ModelT:
+        """在统一尝试预算内完成请求、响应解析和输出结构校验。"""
         payload = {
             "model": self._model,
             "messages": [
@@ -220,14 +233,55 @@ class DeepSeekProductScopeAnalyzer:
             "thinking": {"type": "disabled"},
             "max_tokens": self._max_output_tokens,
         }
-        response = await self._post_with_retry(payload)
-        body = response.json()
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._post(payload)
+                if response.status_code in RETRYABLE_LLM_STATUS_CODES:
+                    last_error = httpx.HTTPStatusError(
+                        "retryable DeepSeek response",
+                        request=response.request,
+                        response=response,
+                    )
+                else:
+                    # 非重试状态码立即失败；成功响应继续执行格式和结构校验。
+                    response.raise_for_status()
+                    try:
+                        return self._parse_json_response(response, output_type)
+                    except ValueError as error:
+                        # JSON 解码和 Pydantic 校验异常都说明本次模型输出不可用，
+                        # 允许重新请求，但不尝试猜测或修补原始模型内容。
+                        last_error = error
+            except httpx.TransportError as error:
+                last_error = error
+
+            if attempt < self._max_retries:
+                backoff_seconds = self._retry_backoff_seconds * (
+                    RETRY_BACKOFF_EXPONENTIAL_BASE**attempt
+                )
+                await asyncio.sleep(backoff_seconds)
+
+        if last_error is None:
+            raise RuntimeError("DeepSeek request failed without an error")
+        raise last_error
+
+    @staticmethod
+    def _parse_json_response(
+        response: httpx.Response,
+        output_type: type[ModelT],
+    ) -> ModelT:
+        """解析并严格校验单次模型响应，不在此方法内执行网络重试。"""
+        try:
+            body = response.json()
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ValueError("LLM response body is not valid JSON") from error
+
         try:
             choice = body["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise ValueError("LLM JSON output was truncated")
             content = choice["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
+        except (AttributeError, KeyError, IndexError, TypeError) as error:
             raise ValueError("LLM response contract is invalid") from error
         if not isinstance(content, str) or not content.strip():
             raise ValueError("LLM returned empty JSON content")
@@ -236,27 +290,6 @@ class DeepSeekProductScopeAnalyzer:
         except json.JSONDecodeError as error:
             raise ValueError("LLM returned invalid JSON content") from error
         return output_type.model_validate(parsed)
-
-    async def _post_with_retry(self, payload: dict[str, object]) -> httpx.Response:
-        last_error: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = await self._post(payload)
-                if response.status_code not in RETRYABLE_LLM_STATUS_CODES:
-                    response.raise_for_status()
-                    return response
-                last_error = httpx.HTTPStatusError(
-                    "retryable DeepSeek response",
-                    request=response.request,
-                    response=response,
-                )
-            except httpx.TransportError as error:
-                last_error = error
-            if attempt < self._max_retries:
-                await asyncio.sleep(self._retry_backoff_seconds * (2**attempt))
-        if last_error is None:
-            raise RuntimeError("DeepSeek request failed without an error")
-        raise last_error
 
     async def _post(self, payload: dict[str, object]) -> httpx.Response:
         headers = {

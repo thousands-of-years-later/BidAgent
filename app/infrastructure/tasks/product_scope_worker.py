@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.application.classify_product_document_scope import (
     RunProductScopeAnalysisHandler,
 )
+from app.application.ports.document_parser import DocumentParser
 from app.infrastructure.db.repositories.ori_document_repository import (
     SqlAlchemyOriDocumentRepository,
 )
@@ -23,6 +24,8 @@ from app.infrastructure.llm.deepseek_product_scope_analyzer import (
     DeepSeekProductScopeAnalyzer,
 )
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
+from app.infrastructure.parsing.document_parser_router import FormatRoutingDocumentParser
+from app.infrastructure.parsing.docx_document_parser import DocxDocumentParser
 from app.infrastructure.parsing.mineru_document_parser import MinerUDocumentParser
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
 from app.shared.config import Settings, get_settings
@@ -46,7 +49,7 @@ class ProductScopeWorker:
         self,
         *,
         session_factory: async_sessionmaker[AsyncSession],
-        parser: MinerUDocumentParser,
+        parser: DocumentParser,
         analyzer: DeepSeekProductScopeAnalyzer,
         poll_interval_seconds: float,
         lease_seconds: float,
@@ -155,7 +158,10 @@ def build_product_scope_worker(settings: Settings) -> ProductScopeWorker:
         task_timeout_seconds=settings.mineru_task_timeout_seconds,
         max_result_bytes=settings.mineru_max_result_bytes,
     )
-    parser = MinerUDocumentParser(storage=storage, client=mineru_client)
+    parser = FormatRoutingDocumentParser(
+        pdf_parser=MinerUDocumentParser(storage=storage, client=mineru_client),
+        docx_parser=DocxDocumentParser(storage=storage),
+    )
     analyzer = DeepSeekProductScopeAnalyzer(
         base_url=settings.deepseek_base_url,
         api_key=settings.deepseek_api_key,

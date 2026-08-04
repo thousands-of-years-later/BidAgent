@@ -6,13 +6,13 @@ from app.agents.product_scope_output_schemas import EvidenceCandidate
 
 
 TITLE_SYSTEM_PROMPT = """你负责判断产品文档覆盖一个产品还是多个不同型号产品。
-必须只依据用户提供的文件名，不使用外部知识，不补全未出现的型号。
+必须只依据用户提供的文件名，不使用外部知识，不补全未出现的型号，当文件名没有具体型号时，没有肯定的把握都要输出UNKNOWN
 必须输出合法 json，格式示例：
 {"decision":"SINGLE|MULTIPLE|UNKNOWN","products":[{"name":null,"model":"型号"}],"evidence_block_ids":["document-title"],"reason":"简短依据"}
 SINGLE 必须正好有一个名称或型号；MULTIPLE 必须至少有两个不同的具体型号且每项 model 均非空；证据不足时 products 为空并输出 UNKNOWN。
 """
 
-CANDIDATE_SYSTEM_PROMPT = """从给定标题和目录候选中，选择能够判断产品是单一产品还是多个不同型号产品的候选。
+CANDIDATE_SYSTEM_PROMPT = """从给定标题和目录候选中，选择能够判断产品是单一产品还是多个不同型号产品的候选。比如型号，介绍，名字等。
 不得返回输入中不存在的 block_id。必须输出合法 json，格式示例：
 {"selected":[{"block_id":"p0001-cl0000","block_type":"TITLE"}],"reason":"简短依据"}
 没有有用候选时 selected 返回空数组。

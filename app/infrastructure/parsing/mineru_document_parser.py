@@ -4,7 +4,7 @@ import tempfile
 
 from app.application.ports.document_parser import ParsedDocumentArtifacts
 from app.application.ports.object_storage import ObjectStorage
-from app.domain.ori_document import OriDocument
+from app.domain.ori_document import DocumentFormat, OriDocument
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
 from app.infrastructure.parsing.mineru_document_ir_normalizer import (
     MinerUDocumentIRNormalizer,
@@ -34,6 +34,8 @@ class MinerUDocumentParser:
 
     async def parse(self, document: OriDocument) -> ParsedDocumentArtifacts:
         """解析整份源文档；超过内存阈值时临时流自动落盘并在结束时删除。"""
+        if document.file_format is not DocumentFormat.PDF:
+            raise ValueError("MinerUDocumentParser only supports PDF documents")
         with tempfile.SpooledTemporaryFile(
             max_size=self._spooled_pdf_memory_bytes,
             mode="w+b",

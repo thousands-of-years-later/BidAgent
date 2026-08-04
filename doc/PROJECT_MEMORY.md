@@ -20,7 +20,7 @@
 - 文件格式：PDF 或 DOCX。
 - 文件hash和文档版本。
 - 上传日期和失效日期。
-- 页数
+- PDF 的物理页数；DOCX 在未渲染时保持为空，不得由 OOXML 节数量推断
 
 文件hash用于内容去重和完整性校验；同一文档的不同版本必须分别保存，不能用新版本覆盖历史版本。
 
@@ -29,10 +29,10 @@
 产品 PDF 或 DOCX 上传成功后必须幂等创建异步范围分析任务，上传接口不等待 MinerU 或 LLM。判定顺序固定为：
 
 1. 使用上传文件名去除扩展名后的文本作为文档标题，先交给 LLM 判断。
-2. 标题不能确定时，MinerU 3.4.4 解析整个源文档，同时保存原始 `middle.json`、`content_list.json` 和统一 `DocumentIR`；DOCX 使用 MinerU Office 后端直接解析，不转换为 PDF。
-3. 收集前 10 个解析页中的所有标题和 MinerU `index` 目录块，让 LLM 只从给定块 ID 中选择有效证据。
-4. 标题证据使用该标题至下一个同级或更高级标题之间的正文；目录证据必须先建立唯一的“印刷页码到解析页码”映射，再使用目标页正文。
-5. 前 10 页无法确定且文档超过 10 页时，使用完整前 20 页重新选择证据；文档不足 20 页时该阶段覆盖全文。
+2. 标题不能确定时按格式解析整个源文档：PDF 使用 MinerU 3.4.4，并保存原始 `middle.json`、`content_list.json` 和统一 `DocumentIR`；DOCX 使用本地 `python-docx` 包级校验与受限 OOXML/XML 解析，不调用 MinerU Office 后端，也不转换为 PDF。DOCX 仅保存 `DocumentIR`。
+3. PDF 收集前 10 个物理页中的标题和 MinerU `index` 目录块；DOCX 收集全文目录及前 10 个标题结构。LLM 只能从给定块 ID 中选择有效证据。
+4. 标题证据使用该标题至下一个同级或更高级标题之间的正文；PDF 目录证据必须先建立唯一的“印刷页码到解析页码”映射，DOCX 目录证据必须通过内部超链接书签唯一定位到正文标题。
+5. PDF 前 10 页无法确定且文档超过 10 页时，使用完整前 20 页重新选择证据；DOCX 则依次扩展到前 20 个、前 30 个标题结构。两者仍不能确定时均保留 `UNKNOWN`。
 6. 仍不能确定时保留机器结论 `UNKNOWN`，进入 `NEEDS_HUMAN_REVIEW`，不得自动转为 `SINGLE` 或 `MULTIPLE`。
 
 结果约束：
@@ -41,7 +41,7 @@
 - `MULTIPLE` 必须保存至少两个去重后的具体型号，每项 `model` 均不能为空。
 - MinerU/LLM 超时、网络错误或响应契约错误属于任务 `FAILED`，不是业务 `UNKNOWN`。
 - 人工判断不会覆盖机器步骤和证据，只追加人工审核记录并生成最终结论。
-- 每个统一内容块必须保留稳定块 ID、解析页码、bbox 和原始 MinerU JSON Pointer。
+- 每个统一内容块必须保留稳定块 ID、可用时的物理页码、bbox 和可追溯的源定位：PDF 为 MinerU JSON Pointer，DOCX 为 `word/document.xml` 的 OOXML 路径及书签。
 
 ### 3.3 异步一致性原则
 

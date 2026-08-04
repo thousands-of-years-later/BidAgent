@@ -4,6 +4,7 @@ from pathlib import PurePath
 from uuid import UUID
 
 from app.agents.product_scope_output_schemas import (
+    EvidenceCandidate,
     ExtractedProductIdentity,
     ProductExtractionOutput,
 )
@@ -14,7 +15,7 @@ from app.application.ports.product_scope_analysis_repository import (
 )
 from app.application.ports.product_scope_analyzer import ProductScopeAnalyzer
 from app.business.product_parsing.scope_evidence_builder import ScopeEvidenceBuilder
-from app.domain.document_ir import DocumentBlockType
+from app.domain.document_ir import DocumentBlockType, DocumentPaginationKind
 from app.domain.product_document_scope import (
     ProductScopeAnalysis,
     ProductScopeAnalysisStage,
@@ -26,6 +27,9 @@ from app.shared.exceptions import InvalidProductScopeReviewError
 
 FIRST_ANALYSIS_PAGE_LIMIT = 10
 SECOND_ANALYSIS_PAGE_LIMIT = 20
+FIRST_STRUCTURE_TITLE_LIMIT = 10
+SECOND_STRUCTURE_TITLE_LIMIT = 20
+THIRD_STRUCTURE_TITLE_LIMIT = 30
 DOCUMENT_TITLE_EVIDENCE_ID = "document-title"
 
 
@@ -56,7 +60,7 @@ class StartProductScopeAnalysisHandler:
 
 
 class RunProductScopeAnalysisHandler:
-    """按标题、前10页、前20页的顺序执行一个分析任务。"""
+    """按标题及文档格式对应的证据窗口执行一个分析任务。"""
 
     def __init__(
         self,
@@ -105,6 +109,22 @@ class RunProductScopeAnalysisHandler:
             document.id, artifacts.document_ir.page_count
         )
         evidence_builder = ScopeEvidenceBuilder(artifacts.document_ir)
+        if artifacts.document_ir.pagination_kind is DocumentPaginationKind.PHYSICAL:
+            return await self._run_physical_page_windows(
+                analysis_id,
+                artifacts.document_ir.page_count,
+                evidence_builder,
+            )
+        return await self._run_structural_windows(analysis_id, evidence_builder)
+
+    async def _run_physical_page_windows(
+        self,
+        analysis_id: UUID,
+        page_count: int | None,
+        evidence_builder: ScopeEvidenceBuilder,
+    ) -> ProductScopeAnalysis:
+        if page_count is None:
+            raise ValueError("physical pagination must provide a page count")
 
         first_output = await self._analyze_page_window(
             analysis_id=analysis_id,
@@ -120,7 +140,7 @@ class RunProductScopeAnalysisHandler:
                 first_output,
             )
 
-        if artifacts.document_ir.page_count <= FIRST_ANALYSIS_PAGE_LIMIT:
+        if page_count <= FIRST_ANALYSIS_PAGE_LIMIT:
             return await self._analysis_repository.require_human_review(analysis_id)
 
         second_output = await self._analyze_page_window(
@@ -138,6 +158,46 @@ class RunProductScopeAnalysisHandler:
             )
         return await self._analysis_repository.require_human_review(analysis_id)
 
+    async def _run_structural_windows(
+        self,
+        analysis_id: UUID,
+        evidence_builder: ScopeEvidenceBuilder,
+    ) -> ProductScopeAnalysis:
+        windows = (
+            (
+                FIRST_STRUCTURE_TITLE_LIMIT,
+                ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
+                ProductScopeAnalysisStatus.FIRST_10_STRUCTURE_ANALYZING,
+            ),
+            (
+                SECOND_STRUCTURE_TITLE_LIMIT,
+                ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS,
+                ProductScopeAnalysisStatus.FIRST_20_STRUCTURE_ANALYZING,
+            ),
+            (
+                THIRD_STRUCTURE_TITLE_LIMIT,
+                ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS,
+                ProductScopeAnalysisStatus.FIRST_30_STRUCTURE_ANALYZING,
+            ),
+        )
+        for title_limit, stage, status in windows:
+            output = await self._analyze_structural_window(
+                analysis_id=analysis_id,
+                evidence_builder=evidence_builder,
+                title_limit=title_limit,
+                stage=stage,
+                status=status,
+            )
+            if self._is_conclusive(output):
+                return await self._analysis_repository.complete(
+                    analysis_id,
+                    stage,
+                    output,
+                )
+            if not evidence_builder.has_more_structural_titles(title_limit):
+                return await self._analysis_repository.require_human_review(analysis_id)
+        return await self._analysis_repository.require_human_review(analysis_id)
+
     async def _analyze_page_window(
         self,
         *,
@@ -149,8 +209,46 @@ class RunProductScopeAnalysisHandler:
     ) -> ProductExtractionOutput:
         await self._analysis_repository.set_status(analysis_id, status)
         candidates = evidence_builder.collect_candidates(page_limit)
+        return await self._analyze_candidates(
+            analysis_id=analysis_id,
+            stage=stage,
+            candidates=candidates,
+            empty_reason="指定页面窗口没有标题或目录候选",
+            evidence_builder=evidence_builder,
+        )
+
+    async def _analyze_structural_window(
+        self,
+        *,
+        analysis_id: UUID,
+        evidence_builder: ScopeEvidenceBuilder,
+        title_limit: int,
+        stage: ProductScopeAnalysisStage,
+        status: ProductScopeAnalysisStatus,
+    ) -> ProductExtractionOutput:
+        await self._analysis_repository.set_status(analysis_id, status)
+        candidates = evidence_builder.collect_candidates_for_stage_title_limit(
+            title_limit
+        )
+        return await self._analyze_candidates(
+            analysis_id=analysis_id,
+            stage=stage,
+            candidates=candidates,
+            empty_reason="指定结构窗口没有标题或目录候选",
+            evidence_builder=evidence_builder,
+        )
+
+    async def _analyze_candidates(
+        self,
+        *,
+        analysis_id: UUID,
+        evidence_builder: ScopeEvidenceBuilder,
+        candidates: list[EvidenceCandidate],
+        stage: ProductScopeAnalysisStage,
+        empty_reason: str,
+    ) -> ProductExtractionOutput:
         if not candidates:
-            output = self._unknown("指定页面窗口没有标题或目录候选")
+            output = self._unknown(empty_reason)
             await self._analysis_repository.record_step(
                 analysis_id, stage, [], output
             )
