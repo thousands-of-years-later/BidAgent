@@ -1,7 +1,15 @@
 """产品文档单产品/多型号判定的端到端测试。
 
-上传真实 PDF 或 DOCX，在进程内执行完整判定流水线（标题 → MinerU 解析 → 前 10 页
-→ 前 20 页），并把解析出的产品名称/型号打印到控制台，便于人工核对。
+上传真实 PDF 或 DOCX，在进程内执行完整判定流水线，并把解析出的产品
+名称/型号打印到控制台，便于人工核对。
+
+PDF 与 DOCX 是两个独立测试（test_upload_pdf_and_print_parsed_products /
+test_upload_docx_and_print_parsed_products），各自读取格式专用环境变量，
+按文档格式使用不同的解析器与证据窗口：
+- PDF：MinerU 解析，增量物理页窗口（标题 → 第1–10页 → 第11–20页）；
+- DOCX：本地 python-docx 与 OOXML 解析器，标题结构窗口
+  （标题 → 目录+标题1–10 → 标题11–20 → 标题21–30），不依赖 MinerU 的
+  Office 后端。
 
 运行前提（与 doc/产品文档型号判定.md 一致）：
 - PostgreSQL、MinIO、MinerU 已启动，数据库迁移已执行；
@@ -9,15 +17,16 @@
 - 请先停止 product_scope_worker，本测试在进程内直接执行流水线，
   避免与 Worker 争抢同一分析任务。
 
-用法：
+用法（每个测试在未设置对应环境变量时自动跳过）：
     $env:RUN_INTEGRATION_TESTS=1
-    $env:PRODUCT_SCOPE_TEST_DOCUMENT="D:\\docs\\ECG-1200.pdf"   # 支持 .pdf 和 .docx
+    $env:PRODUCT_SCOPE_TEST_PDF="D:\\docs\\ECG-1200.pdf"    # 仅 PDF 测试
+    $env:PRODUCT_SCOPE_TEST_DOCX="D:\\docs\\ECG-1200.docx"  # 仅 DOCX 测试
     .\\.venv\\Scripts\\python.exe -m pytest tests/integration/test_product_document_scope_e2e.py -s -v
 
 注意：
-- 旧环境变量名 PRODUCT_SCOPE_TEST_PDF 仍可作为别名使用。
-- PDF 使用 MinerU；DOCX 由本地 python-docx 与 OOXML 解析器处理，
-  不依赖 MinerU 的 Office 后端。
+- 旧通用变量 PRODUCT_SCOPE_TEST_DOCUMENT 仍作为回退使用：两个测试都会
+  检查它，但只接受扩展名匹配的文档（一个通用变量只触发其中一个测试）。
+- 同时设置 PDF 与 DOCX 变量时，两个测试会依次执行。
 
 可选环境变量：
 - PRODUCT_SCOPE_TEST_TIMEOUT_SECONDS：整条流水线超时（默认 1800 秒）。
@@ -45,17 +54,23 @@ from starlette.datastructures import Headers, UploadFile
 from app.application.classify_product_document_scope import (
     DOCUMENT_TITLE_EVIDENCE_ID,
     FIRST_ANALYSIS_PAGE_LIMIT,
+    FIRST_ANALYSIS_PAGE_NUMBER,
     FIRST_STRUCTURE_TITLE_LIMIT,
+    FIRST_STRUCTURE_TITLE_NUMBER,
     RunProductScopeAnalysisHandler,
     SECOND_ANALYSIS_PAGE_LIMIT,
+    SECOND_ANALYSIS_PAGE_NUMBER,
     SECOND_STRUCTURE_TITLE_LIMIT,
+    SECOND_STRUCTURE_TITLE_NUMBER,
     StartProductScopeAnalysisHandler,
     THIRD_STRUCTURE_TITLE_LIMIT,
+    THIRD_STRUCTURE_TITLE_NUMBER,
 )
 from app.application.ingest_document import (
     UploadProductDocumentCommand,
     UploadProductDocumentHandler,
 )
+from app.application.ports.document_parser import DocumentParser
 from app.application.ports.object_storage import ObjectStorage
 from app.domain.product_document_scope import (
     ProductScopeAnalysis,
@@ -77,7 +92,6 @@ from app.infrastructure.llm.deepseek_product_scope_analyzer import (
     DeepSeekProductScopeAnalyzer,
 )
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
-from app.infrastructure.parsing.document_parser_router import FormatRoutingDocumentParser
 from app.infrastructure.parsing.docx_document_parser import DocxDocumentParser
 from app.infrastructure.parsing.mineru_document_parser import MinerUDocumentParser
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
@@ -92,8 +106,9 @@ from app.shared.exceptions import ObjectStorageUnavailableError
 
 
 RUN_INTEGRATION_TESTS_ENVIRONMENT_VARIABLE = "RUN_INTEGRATION_TESTS"
-DOCUMENT_PATH_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_DOCUMENT"
-LEGACY_PDF_PATH_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_PDF"
+PDF_PATH_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_PDF"
+DOCX_PATH_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_DOCX"
+GENERIC_DOCUMENT_PATH_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_DOCUMENT"
 TIMEOUT_ENVIRONMENT_VARIABLE = "PRODUCT_SCOPE_TEST_TIMEOUT_SECONDS"
 DEFAULT_PIPELINE_TIMEOUT_SECONDS = 30 * 60
 DEFAULT_PIPELINE_MAX_ATTEMPTS = 3
@@ -108,17 +123,35 @@ STAGE_DISPLAY_NAMES = {
     ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: "前30个标题结构",
     ProductScopeAnalysisStage.HUMAN_REVIEW: "人工复核",
 }
-# 与 collect_candidates 的页面窗口规则保持一致，用于重建发送给 LLM 的候选集。
-PAGE_LIMIT_BY_STAGE = {
-    ProductScopeAnalysisStage.FIRST_10_PAGES: FIRST_ANALYSIS_PAGE_LIMIT,
-    ProductScopeAnalysisStage.FIRST_20_PAGES: SECOND_ANALYSIS_PAGE_LIMIT,
+# 与 ScopeEvidenceBuilder 的增量窗口规则保持一致，用于重建实际发送给 LLM
+# 的候选集。阶段名称表示累计覆盖范围，不表示本次请求重复发送了此前窗口。
+PAGE_WINDOW_BY_STAGE = {
+    ProductScopeAnalysisStage.FIRST_10_PAGES: (
+        FIRST_ANALYSIS_PAGE_NUMBER,
+        FIRST_ANALYSIS_PAGE_LIMIT,
+    ),
+    ProductScopeAnalysisStage.FIRST_20_PAGES: (
+        SECOND_ANALYSIS_PAGE_NUMBER,
+        SECOND_ANALYSIS_PAGE_LIMIT,
+    ),
 }
-STRUCTURE_TITLE_LIMIT_BY_STAGE = {
-    ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS: FIRST_STRUCTURE_TITLE_LIMIT,
-    ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS: SECOND_STRUCTURE_TITLE_LIMIT,
-    ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: THIRD_STRUCTURE_TITLE_LIMIT,
+STRUCTURE_TITLE_WINDOW_BY_STAGE = {
+    ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS: (
+        FIRST_STRUCTURE_TITLE_NUMBER,
+        FIRST_STRUCTURE_TITLE_LIMIT,
+        True,
+    ),
+    ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS: (
+        SECOND_STRUCTURE_TITLE_NUMBER,
+        SECOND_STRUCTURE_TITLE_LIMIT,
+        False,
+    ),
+    ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: (
+        THIRD_STRUCTURE_TITLE_NUMBER,
+        THIRD_STRUCTURE_TITLE_LIMIT,
+        False,
+    ),
 }
-SUPPORTED_DOCUMENT_EXTENSIONS = frozenset({PDF_FILE_EXTENSION, DOCX_FILE_EXTENSION})
 
 # 与 product_scope_worker 保持一致：这些异常属于任务失败而非业务未知。
 KNOWN_ANALYSIS_FAILURES = (
@@ -139,49 +172,82 @@ pytestmark = [
 
 
 class TestProductDocumentScopeE2E:
-    """上传产品 PDF 或 DOCX 并执行完整判定流水线，在控制台输出解析结果。"""
+    """PDF 与 DOCX 分开执行完整判定流水线，在控制台输出解析结果。"""
 
-    def test_upload_and_print_parsed_products(self) -> None:
-        document_path = os.getenv(DOCUMENT_PATH_ENVIRONMENT_VARIABLE) or os.getenv(
-            LEGACY_PDF_PATH_ENVIRONMENT_VARIABLE
-        )
-        if not document_path:
-            pytest.skip(
-                "Set PRODUCT_SCOPE_TEST_DOCUMENT to a real PDF or DOCX path"
-            )
-        document_file = Path(document_path)
-        if not document_file.is_file():
-            pytest.fail(f"测试文档不存在: {document_file}")
-        media_type = _media_type_for_test_document(document_file)
+    def test_upload_pdf_and_print_parsed_products(self) -> None:
+        """PDF 端到端：标题 → 第1–10页 → 第11–20页的增量窗口。"""
+        document_path = _document_path_for_extension(PDF_FILE_EXTENSION)
+        if document_path is None:
+            pytest.skip("Set PRODUCT_SCOPE_TEST_PDF to a real PDF path")
         settings = get_settings()
         if settings.deepseek_api_key is None:
             pytest.skip("DEEPSEEK_API_KEY is not configured in .env")
-        asyncio.run(_run_e2e(document_file, media_type, settings))
+        asyncio.run(_run_pdf_e2e(document_path, settings))
+
+    def test_upload_docx_and_print_parsed_products(self) -> None:
+        """DOCX 端到端：目录+标题1–10 → 标题11–20 → 标题21–30。"""
+        document_path = _document_path_for_extension(DOCX_FILE_EXTENSION)
+        if document_path is None:
+            pytest.skip("Set PRODUCT_SCOPE_TEST_DOCX to a real DOCX path")
+        settings = get_settings()
+        if settings.deepseek_api_key is None:
+            pytest.skip("DEEPSEEK_API_KEY is not configured in .env")
+        asyncio.run(_run_docx_e2e(document_path, settings))
 
 
-async def _run_e2e(
+async def _run_pdf_e2e(document_path: Path, settings: Settings) -> None:
+    """按 PDF 流水线执行：只构建 MinerU 解析器，不接触 DOCX 解析。"""
+    storage = build_minio_object_storage(settings)
+    parser = MinerUDocumentParser(
+        storage=storage,
+        client=MinerUApiClient(
+            base_url=settings.mineru_base_url,
+            backend=settings.mineru_backend,
+            connect_timeout_seconds=settings.mineru_connect_timeout_seconds,
+            read_timeout_seconds=settings.mineru_read_timeout_seconds,
+            poll_interval_seconds=settings.mineru_poll_interval_seconds,
+            task_timeout_seconds=settings.mineru_task_timeout_seconds,
+            max_result_bytes=settings.mineru_max_result_bytes,
+        ),
+    )
+    await _run_analysis(
+        document_path=document_path,
+        media_type=PDF_MEDIA_TYPE,
+        settings=settings,
+        parser=parser,
+        pipeline_description="标题 → 第1–10页 → 第11–20页",
+        requires_mineru=True,
+        page_label="解析页数",
+    )
+
+
+async def _run_docx_e2e(document_path: Path, settings: Settings) -> None:
+    """按 DOCX 流水线执行：只构建本地 OOXML 解析器，不依赖 MinerU。"""
+    parser = DocxDocumentParser(storage=build_minio_object_storage(settings))
+    await _run_analysis(
+        document_path=document_path,
+        media_type=DOCX_MEDIA_TYPE,
+        settings=settings,
+        parser=parser,
+        pipeline_description="标题 → 目录+标题1–10 → 标题11–20 → 标题21–30",
+        requires_mineru=False,
+        page_label=None,
+    )
+
+
+async def _run_analysis(
+    *,
     document_path: Path,
     media_type: str,
     settings: Settings,
+    parser: DocumentParser,
+    pipeline_description: str,
+    requires_mineru: bool,
+    page_label: str | None,
 ) -> None:
     """上传、创建任务、执行流水线并打印最终产品结论。"""
     session_factory = get_session_factory()
     storage = build_minio_object_storage(settings)
-    parser = FormatRoutingDocumentParser(
-        pdf_parser=MinerUDocumentParser(
-            storage=storage,
-            client=MinerUApiClient(
-                base_url=settings.mineru_base_url,
-                backend=settings.mineru_backend,
-                connect_timeout_seconds=settings.mineru_connect_timeout_seconds,
-                read_timeout_seconds=settings.mineru_read_timeout_seconds,
-                poll_interval_seconds=settings.mineru_poll_interval_seconds,
-                task_timeout_seconds=settings.mineru_task_timeout_seconds,
-                max_result_bytes=settings.mineru_max_result_bytes,
-            ),
-        ),
-        docx_parser=DocxDocumentParser(storage=storage),
-    )
     analyzer = DeepSeekProductScopeAnalyzer(
         base_url=settings.deepseek_base_url,
         api_key=settings.deepseek_api_key,
@@ -194,7 +260,7 @@ async def _run_e2e(
         chunk_overlap_characters=settings.deepseek_chunk_overlap_characters,
     )
 
-    _print_header(document_path)
+    _print_header(document_path, requires_mineru)
 
     async with session_factory() as session:
         upload_handler = UploadProductDocumentHandler(
@@ -237,7 +303,7 @@ async def _run_e2e(
         raise AssertionError(
             "分析任务正被其他执行者领取，请先停止 product_scope_worker 再运行本测试"
         )
-    _print("开始执行判定流水线（标题 → 前10页 → 前20页），正在解析并调用 LLM…")
+    _print(f"开始执行判定流水线（{pipeline_description}），正在解析并调用 LLM…")
 
     timeout_seconds = float(
         os.getenv(
@@ -300,7 +366,7 @@ async def _run_e2e(
         )
     if result is None:
         raise AssertionError("分析记录意外丢失")
-    _print_result(result, elapsed_seconds)
+    _print_result(result, elapsed_seconds, page_label)
     await _print_llm_selected_evidence(
         session_factory=session_factory,
         analysis_id=analysis.id,
@@ -335,7 +401,11 @@ async def _watch_status(
         await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
 
 
-def _print_result(result: ProductScopeAnalysis, elapsed_seconds: float) -> None:
+def _print_result(
+    result: ProductScopeAnalysis,
+    elapsed_seconds: float,
+    page_label: str | None,
+) -> None:
     _print_separator()
     _print("判定结果")
     _print(f"  状态: {result.status.value}")
@@ -345,7 +415,11 @@ def _print_result(result: ProductScopeAnalysis, elapsed_seconds: float) -> None:
         "  来源阶段: "
         f"{result.source_stage.value if result.source_stage is not None else '-'}"
     )
-    _print(f"  解析页数: {result.page_count if result.page_count is not None else '-'}")
+    if page_label is not None:
+        # DOCX 不统计物理页数（page_label=None），由解析统计给出结构单元数。
+        _print(
+            f"  {page_label}: {result.page_count if result.page_count is not None else '-'}"
+        )
     if result.error_code is not None:
         _print(f"  错误代码: {result.error_code}")
     _print("  解析产品:")
@@ -404,11 +478,24 @@ async def _print_llm_selected_evidence(
     _print("发送给 LLM 的标题/目录候选集与选定证据")
     if block_texts:
         distribution: dict[str, int] = {}
-        physical_pages = {physical_page for _, _, physical_page in block_texts.values()}
-        for block_type, _text, _physical_page in block_texts.values():
+        for block_type, _text, _physical_page, _document_order in block_texts.values():
             distribution[block_type] = distribution.get(block_type, 0) + 1
+        physical_pages = {
+            physical_page
+            for _, _, physical_page, _document_order in block_texts.values()
+            if physical_page is not None
+        }
+        if physical_pages:
+            location = f"{len(physical_pages)} 页"
+        else:
+            # DOCX 无物理页，按结构单元（document_order）统计。
+            structural_units = {
+                document_order
+                for _, _, _physical_page, document_order in block_texts.values()
+            }
+            location = f"{len(structural_units)} 个结构单元"
         _print(
-            f"  解析统计: {len(physical_pages)} 页, "
+            f"  解析统计: {location}, "
             f"块类型分布={dict(sorted(distribution.items()))}"
         )
     elif document_ir_object_key:
@@ -481,31 +568,35 @@ def _candidate_block_ids(
     block_texts: dict[str, tuple[str, str, int | None, int]],
     stage: ProductScopeAnalysisStage,
 ) -> list[str]:
-    """按 ScopeEvidenceBuilder.collect_candidates 规则重建发送给 LLM 的候选集。
+    """按 ScopeEvidenceBuilder 的增量窗口规则重建发送给 LLM 的候选集。
 
-    候选 = 指定页面窗口内（前 10 或前 20 物理页）的全部 TITLE/INDEX 块。
+    PDF 候选 = 本阶段页区间内的全部 TITLE/INDEX 块；
+    DOCX 候选 = 首阶段的全部 INDEX 块加标题 1–10，后续阶段仅提交新增标题。
     """
-    limit = PAGE_LIMIT_BY_STAGE.get(stage)
-    if limit is not None:
+    page_window = PAGE_WINDOW_BY_STAGE.get(stage)
+    if page_window is not None:
+        first_page_number, last_page_number = page_window
         return [
             block_id
             for block_id, (block_type, _text, physical_page, _document_order) in block_texts.items()
             if block_type in {"TITLE", "INDEX"}
             and physical_page is not None
-            and physical_page <= limit
+            and first_page_number <= physical_page <= last_page_number
         ]
 
-    title_limit = STRUCTURE_TITLE_LIMIT_BY_STAGE.get(stage)
-    if title_limit is None:
+    title_window = STRUCTURE_TITLE_WINDOW_BY_STAGE.get(stage)
+    if title_window is None:
         return []
+    first_title_number, last_title_number, include_indexes = title_window
     candidate_ids: list[str] = []
     title_count = 0
     for block_id, (block_type, _text, _physical_page, _document_order) in block_texts.items():
-        if block_type == "INDEX":
+        if block_type == "INDEX" and include_indexes:
             candidate_ids.append(block_id)
-        elif block_type == "TITLE" and title_count < title_limit:
-            candidate_ids.append(block_id)
+        elif block_type == "TITLE":
             title_count += 1
+            if first_title_number <= title_count <= last_title_number:
+                candidate_ids.append(block_id)
     return candidate_ids
 
 
@@ -561,19 +652,44 @@ def _assert_parsed_products(result: ProductScopeAnalysis) -> None:
     assert result.products, "COMPLETED 结论必须包含产品"
 
 
-def _media_type_for_test_document(document_path: Path) -> str:
-    """按扩展名返回上传媒体类型，与上传校验规则一致。"""
-    suffix = document_path.suffix.lower()
-    if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
-        pytest.fail(f"测试文档必须是 .pdf 或 .docx: {document_path}")
-    return PDF_MEDIA_TYPE if suffix == PDF_FILE_EXTENSION else DOCX_MEDIA_TYPE
+def _document_path_for_extension(extension: str) -> Path | None:
+    """按扩展名挑选测试文档：格式专用变量优先，通用变量仅接受扩展名匹配的文档。"""
+    format_variable = (
+        PDF_PATH_ENVIRONMENT_VARIABLE
+        if extension == PDF_FILE_EXTENSION
+        else DOCX_PATH_ENVIRONMENT_VARIABLE
+    )
+    for environment_variable in (
+        format_variable,
+        GENERIC_DOCUMENT_PATH_ENVIRONMENT_VARIABLE,
+    ):
+        value = os.getenv(environment_variable)
+        if not value:
+            continue
+        document_path = Path(value)
+        if not document_path.is_file():
+            pytest.fail(f"测试文档不存在: {document_path}")
+        if document_path.suffix.lower() != extension:
+            if environment_variable == format_variable:
+                pytest.fail(
+                    f"{format_variable} 必须指向 {extension} 文档: {document_path}"
+                )
+            continue  # 通用变量扩展名不匹配时交给另一个格式的测试处理
+        return document_path
+    return None
 
 
-def _print_header(document_path: Path) -> None:
+def _print_header(document_path: Path, requires_mineru: bool) -> None:
     _print_separator()
     _print("产品文档型号判定 · 端到端测试")
     _print(f"  文档: {document_path}")
-    _print("  请确认 PostgreSQL/MinIO/MinerU 已启动且 product_scope_worker 未运行")
+    if requires_mineru:
+        _print("  请确认 PostgreSQL/MinIO/MinerU 已启动且 product_scope_worker 未运行")
+    else:
+        _print(
+            "  请确认 PostgreSQL/MinIO 已启动且 product_scope_worker 未运行"
+            "（DOCX 本地解析，无需 MinerU）"
+        )
     _print_separator()
 
 

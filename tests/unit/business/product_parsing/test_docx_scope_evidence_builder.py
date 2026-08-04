@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.business.product_parsing.scope_evidence_builder import ScopeEvidenceBuilder
 from app.domain.document_ir import (
     DocumentBlock,
@@ -17,12 +19,32 @@ EXPANDED_TITLE_LIMIT = 20
 FINAL_TITLE_LIMIT = 30
 
 
-def _docx_document(title_count: int) -> DocumentIR:
+def _docx_document(
+    title_count: int,
+    *,
+    include_index: bool = False,
+) -> DocumentIR:
     pages = tuple(
         DocumentPage(
             document_order=index,
             physical_page_number=None,
             blocks=(
+                *(
+                    (
+                        DocumentBlock(
+                            id="index-model",
+                            type=DocumentBlockType.INDEX,
+                            text="型号目录",
+                            source=DocumentBlockSource(
+                                artifact="word/document.xml",
+                                locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                                source_pointer="/w:document/w:body/w:p[0]",
+                            ),
+                        ),
+                    )
+                    if include_index and index == 1
+                    else ()
+                ),
                 DocumentBlock(
                     id=f"title-{index}",
                     type=DocumentBlockType.TITLE,
@@ -49,22 +71,55 @@ def _docx_document(title_count: int) -> DocumentIR:
     )
 
 
-def test_docx_candidate_windows_expand_from_ten_to_twenty_then_thirty_titles() -> None:
-    builder = ScopeEvidenceBuilder(_docx_document(title_count=31))
+def test_docx_candidate_windows_use_disjoint_title_ranges() -> None:
+    builder = ScopeEvidenceBuilder(_docx_document(title_count=31, include_index=True))
 
-    primary = builder.collect_candidates_for_stage_title_limit(PRIMARY_TITLE_LIMIT)
-    expanded = builder.collect_candidates_for_stage_title_limit(EXPANDED_TITLE_LIMIT)
-    final = builder.collect_candidates_for_stage_title_limit(FINAL_TITLE_LIMIT)
+    primary = builder.collect_candidates_for_title_range(
+        first_title_number=1,
+        last_title_number=PRIMARY_TITLE_LIMIT,
+        include_indexes=True,
+    )
+    expanded = builder.collect_candidates_for_title_range(
+        first_title_number=PRIMARY_TITLE_LIMIT + 1,
+        last_title_number=EXPANDED_TITLE_LIMIT,
+        include_indexes=False,
+    )
+    final = builder.collect_candidates_for_title_range(
+        first_title_number=EXPANDED_TITLE_LIMIT + 1,
+        last_title_number=FINAL_TITLE_LIMIT,
+        include_indexes=False,
+    )
 
     assert [candidate.block_id for candidate in primary] == [
-        f"title-{index}" for index in range(1, PRIMARY_TITLE_LIMIT + 1)
+        "index-model",
+        *(f"title-{index}" for index in range(1, PRIMARY_TITLE_LIMIT + 1)),
     ]
     assert [candidate.block_id for candidate in expanded] == [
-        f"title-{index}" for index in range(1, EXPANDED_TITLE_LIMIT + 1)
+        f"title-{index}"
+        for index in range(PRIMARY_TITLE_LIMIT + 1, EXPANDED_TITLE_LIMIT + 1)
     ]
     assert [candidate.block_id for candidate in final] == [
-        f"title-{index}" for index in range(1, FINAL_TITLE_LIMIT + 1)
+        f"title-{index}"
+        for index in range(EXPANDED_TITLE_LIMIT + 1, FINAL_TITLE_LIMIT + 1)
     ]
+
+
+@pytest.mark.parametrize(
+    ("first_title_number", "last_title_number"),
+    ((0, PRIMARY_TITLE_LIMIT), (EXPANDED_TITLE_LIMIT, PRIMARY_TITLE_LIMIT)),
+)
+def test_docx_candidate_windows_reject_invalid_title_ranges(
+    first_title_number: int,
+    last_title_number: int,
+) -> None:
+    builder = ScopeEvidenceBuilder(_docx_document(title_count=PRIMARY_TITLE_LIMIT))
+
+    with pytest.raises(ValueError, match="title range"):
+        builder.collect_candidates_for_title_range(
+            first_title_number=first_title_number,
+            last_title_number=last_title_number,
+            include_indexes=False,
+        )
 
 
 def test_docx_index_uses_bookmark_target_without_inventing_a_page_number() -> None:

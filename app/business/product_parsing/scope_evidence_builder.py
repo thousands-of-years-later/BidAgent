@@ -15,6 +15,7 @@ from app.domain.document_ir import (
 
 
 INDEX_TARGET_PAGE_PATTERN = re.compile(r"(?:\.{2,}|\s)(\d+)\s*$", re.MULTILINE)
+FIRST_WINDOW_POSITION = 1
 
 
 class ScopeEvidence(BaseModel):
@@ -39,16 +40,33 @@ class ScopeEvidenceBuilder:
             for block in page.blocks
         }
 
-    def collect_candidates(self, page_limit: int) -> list[EvidenceCandidate]:
-        """收集指定物理页窗口内的全部标题和 MinerU 目录块。"""
+    def collect_candidates(
+        self,
+        *,
+        first_page_number: int,
+        last_page_number: int,
+    ) -> list[EvidenceCandidate]:
+        """收集闭区间物理页窗口内的全部标题和 MinerU 目录块。
+
+        每次 LLM 调用只能处理此前尚未提交的页区间。例如第二阶段传入
+        ``11`` 至 ``20``，不能再把第 1 至 10 页的候选重复发送给 LLM。
+        """
         if self._document.pagination_kind is not DocumentPaginationKind.PHYSICAL:
             raise ValueError("physical page candidates require physical pagination")
+        self._validate_candidate_range(
+            first_position=first_page_number,
+            last_position=last_page_number,
+            range_name="physical page window",
+        )
         candidates: list[EvidenceCandidate] = []
         page_count = self._document.page_count
         if page_count is None:
             raise ValueError("physical pagination must provide a page count")
-        effective_limit = min(page_limit, page_count)
-        for page in self._document.pages[:effective_limit]:
+        # 物理分页已经保证 pages 按物理页连续排序；文档不足窗口上限时仅扫描
+        # 实际存在的尾页，仍保持窗口的下界语义不变。
+        effective_last_page_number = min(last_page_number, page_count)
+        start_index = first_page_number - FIRST_WINDOW_POSITION
+        for page in self._document.pages[start_index:effective_last_page_number]:
             for block in page.blocks:
                 if block.type not in {
                     DocumentBlockType.TITLE,
@@ -67,22 +85,36 @@ class ScopeEvidenceBuilder:
                 )
         return candidates
 
-    def collect_candidates_for_stage_title_limit(
+    def collect_candidates_for_title_range(
         self,
-        title_limit: int,
+        *,
+        first_title_number: int,
+        last_title_number: int,
+        include_indexes: bool,
     ) -> list[EvidenceCandidate]:
-        """DOCX 使用目录全文加前 N 个标题作为结构窗口，不伪造物理页。"""
+        """收集闭区间标题窗口；目录候选仅在指定阶段首次提交。
+
+        DOCX 没有可信物理页，标题按文档顺序从 1 开始编号。首个窗口可携带
+        全部目录候选；扩展窗口必须把 ``include_indexes`` 设为 ``False``，以
+        防止目录和先前标题在后续 LLM 调用中重复出现。
+        """
         if self._document.pagination_kind is not DocumentPaginationKind.STRUCTURAL:
             raise ValueError("structural candidates require structural pagination")
+        self._validate_candidate_range(
+            first_position=first_title_number,
+            last_position=last_title_number,
+            range_name="structural title range",
+        )
         candidates: list[EvidenceCandidate] = []
         title_count = 0
         for page in self._document.pages:
             for block in page.blocks:
-                if block.type is DocumentBlockType.INDEX:
+                if block.type is DocumentBlockType.INDEX and include_indexes:
                     candidates.append(self._candidate(block, page))
-                elif block.type is DocumentBlockType.TITLE and title_count < title_limit:
-                    candidates.append(self._candidate(block, page))
+                elif block.type is DocumentBlockType.TITLE:
                     title_count += 1
+                    if first_title_number <= title_count <= last_title_number:
+                        candidates.append(self._candidate(block, page))
         return candidates
 
     def has_more_structural_titles(self, title_limit: int) -> bool:
@@ -193,6 +225,20 @@ class ScopeEvidenceBuilder:
             document_order=page.document_order,
             level=block.level,
         )
+
+    @staticmethod
+    def _validate_candidate_range(
+        *,
+        first_position: int,
+        last_position: int,
+        range_name: str,
+    ) -> None:
+        """拒绝零、负数或反向区间，避免错误配置造成候选遗漏。"""
+        if (
+            first_position < FIRST_WINDOW_POSITION
+            or last_position < first_position
+        ):
+            raise ValueError(f"invalid {range_name}")
 
     def _require_block(
         self,

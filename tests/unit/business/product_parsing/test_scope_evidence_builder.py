@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.business.product_parsing.scope_evidence_builder import ScopeEvidenceBuilder
 from app.domain.document_ir import (
     DocumentBlock,
@@ -78,23 +80,41 @@ def _document() -> DocumentIR:
     )
 
 
-def test_collect_candidates_obeys_first_ten_and_first_twenty_windows() -> None:
+def test_collect_candidates_uses_disjoint_physical_page_windows() -> None:
     builder = ScopeEvidenceBuilder(_document())
 
-    first_ten = builder.collect_candidates(page_limit=10)
-    first_twenty = builder.collect_candidates(page_limit=20)
+    first_ten = builder.collect_candidates(
+        first_page_number=1,
+        last_page_number=10,
+    )
+    second_ten = builder.collect_candidates(
+        first_page_number=11,
+        last_page_number=20,
+    )
 
     assert [candidate.block_id for candidate in first_ten] == [
         "title-1",
         "title-2",
         "index-1",
     ]
-    assert [candidate.block_id for candidate in first_twenty] == [
-        "title-1",
-        "title-2",
-        "index-1",
-        "title-15",
-    ]
+    assert [candidate.block_id for candidate in second_ten] == ["title-15"]
+
+
+@pytest.mark.parametrize(
+    ("first_page_number", "last_page_number"),
+    ((0, 10), (11, 10)),
+)
+def test_collect_candidates_rejects_invalid_physical_page_window(
+    first_page_number: int,
+    last_page_number: int,
+) -> None:
+    builder = ScopeEvidenceBuilder(_document())
+
+    with pytest.raises(ValueError, match="page window"):
+        builder.collect_candidates(
+            first_page_number=first_page_number,
+            last_page_number=last_page_number,
+        )
 
 
 def test_title_body_stops_at_next_same_or_higher_level_title() -> None:

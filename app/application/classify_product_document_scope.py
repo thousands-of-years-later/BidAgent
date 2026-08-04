@@ -25,10 +25,15 @@ from app.domain.product_document_scope import (
 from app.shared.exceptions import InvalidProductScopeReviewError
 
 
+FIRST_ANALYSIS_PAGE_NUMBER = 1
 FIRST_ANALYSIS_PAGE_LIMIT = 10
+SECOND_ANALYSIS_PAGE_NUMBER = FIRST_ANALYSIS_PAGE_LIMIT + 1
 SECOND_ANALYSIS_PAGE_LIMIT = 20
+FIRST_STRUCTURE_TITLE_NUMBER = 1
 FIRST_STRUCTURE_TITLE_LIMIT = 10
+SECOND_STRUCTURE_TITLE_NUMBER = FIRST_STRUCTURE_TITLE_LIMIT + 1
 SECOND_STRUCTURE_TITLE_LIMIT = 20
+THIRD_STRUCTURE_TITLE_NUMBER = SECOND_STRUCTURE_TITLE_LIMIT + 1
 THIRD_STRUCTURE_TITLE_LIMIT = 30
 DOCUMENT_TITLE_EVIDENCE_ID = "document-title"
 
@@ -129,7 +134,8 @@ class RunProductScopeAnalysisHandler:
         first_output = await self._analyze_page_window(
             analysis_id=analysis_id,
             evidence_builder=evidence_builder,
-            page_limit=FIRST_ANALYSIS_PAGE_LIMIT,
+            first_page_number=FIRST_ANALYSIS_PAGE_NUMBER,
+            last_page_number=FIRST_ANALYSIS_PAGE_LIMIT,
             stage=ProductScopeAnalysisStage.FIRST_10_PAGES,
             status=ProductScopeAnalysisStatus.FIRST_10_ANALYZING,
         )
@@ -146,7 +152,8 @@ class RunProductScopeAnalysisHandler:
         second_output = await self._analyze_page_window(
             analysis_id=analysis_id,
             evidence_builder=evidence_builder,
-            page_limit=SECOND_ANALYSIS_PAGE_LIMIT,
+            first_page_number=SECOND_ANALYSIS_PAGE_NUMBER,
+            last_page_number=SECOND_ANALYSIS_PAGE_LIMIT,
             stage=ProductScopeAnalysisStage.FIRST_20_PAGES,
             status=ProductScopeAnalysisStatus.FIRST_20_ANALYZING,
         )
@@ -165,26 +172,34 @@ class RunProductScopeAnalysisHandler:
     ) -> ProductScopeAnalysis:
         windows = (
             (
+                FIRST_STRUCTURE_TITLE_NUMBER,
                 FIRST_STRUCTURE_TITLE_LIMIT,
+                True,
                 ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_10_STRUCTURE_ANALYZING,
             ),
             (
+                SECOND_STRUCTURE_TITLE_NUMBER,
                 SECOND_STRUCTURE_TITLE_LIMIT,
+                False,
                 ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_20_STRUCTURE_ANALYZING,
             ),
             (
+                THIRD_STRUCTURE_TITLE_NUMBER,
                 THIRD_STRUCTURE_TITLE_LIMIT,
+                False,
                 ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_30_STRUCTURE_ANALYZING,
             ),
         )
-        for title_limit, stage, status in windows:
+        for first_title_number, last_title_number, include_indexes, stage, status in windows:
             output = await self._analyze_structural_window(
                 analysis_id=analysis_id,
                 evidence_builder=evidence_builder,
-                title_limit=title_limit,
+                first_title_number=first_title_number,
+                last_title_number=last_title_number,
+                include_indexes=include_indexes,
                 stage=stage,
                 status=status,
             )
@@ -194,7 +209,7 @@ class RunProductScopeAnalysisHandler:
                     stage,
                     output,
                 )
-            if not evidence_builder.has_more_structural_titles(title_limit):
+            if not evidence_builder.has_more_structural_titles(last_title_number):
                 return await self._analysis_repository.require_human_review(analysis_id)
         return await self._analysis_repository.require_human_review(analysis_id)
 
@@ -203,12 +218,16 @@ class RunProductScopeAnalysisHandler:
         *,
         analysis_id: UUID,
         evidence_builder: ScopeEvidenceBuilder,
-        page_limit: int,
+        first_page_number: int,
+        last_page_number: int,
         stage: ProductScopeAnalysisStage,
         status: ProductScopeAnalysisStatus,
     ) -> ProductExtractionOutput:
         await self._analysis_repository.set_status(analysis_id, status)
-        candidates = evidence_builder.collect_candidates(page_limit)
+        candidates = evidence_builder.collect_candidates(
+            first_page_number=first_page_number,
+            last_page_number=last_page_number,
+        )
         return await self._analyze_candidates(
             analysis_id=analysis_id,
             stage=stage,
@@ -222,13 +241,17 @@ class RunProductScopeAnalysisHandler:
         *,
         analysis_id: UUID,
         evidence_builder: ScopeEvidenceBuilder,
-        title_limit: int,
+        first_title_number: int,
+        last_title_number: int,
+        include_indexes: bool,
         stage: ProductScopeAnalysisStage,
         status: ProductScopeAnalysisStatus,
     ) -> ProductExtractionOutput:
         await self._analysis_repository.set_status(analysis_id, status)
-        candidates = evidence_builder.collect_candidates_for_stage_title_limit(
-            title_limit
+        candidates = evidence_builder.collect_candidates_for_title_range(
+            first_title_number=first_title_number,
+            last_title_number=last_title_number,
+            include_indexes=include_indexes,
         )
         return await self._analyze_candidates(
             analysis_id=analysis_id,

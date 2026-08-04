@@ -351,7 +351,7 @@ async def test_first_ten_page_title_can_complete_after_title_is_unknown() -> Non
 
 
 @pytest.mark.asyncio
-async def test_first_twenty_reuses_full_window_and_can_complete() -> None:
+async def test_first_twenty_uses_only_new_page_window_and_can_complete() -> None:
     document = _document()
     document_repository = FakeDocumentRepository(document)
     analysis_repository = FakeAnalysisRepository(document.id)
@@ -360,9 +360,9 @@ async def test_first_twenty_reuses_full_window_and_can_complete() -> None:
     def select_new_candidate(
         candidates: list[EvidenceCandidate],
     ) -> CandidateSelectionOutput:
-        if len(candidates) == 1:
+        if candidates[0].block_id == "title-1":
             return _none_selected(candidates)
-        candidate = candidates[-1]
+        candidate = candidates[0]
         return CandidateSelectionOutput(
             selected=[
                 SelectedEvidenceCandidate(
@@ -391,7 +391,11 @@ async def test_first_twenty_reuses_full_window_and_can_complete() -> None:
     result = await handler.execute(analysis_repository.analysis.id)
 
     assert result.source_stage is ProductScopeAnalysisStage.FIRST_20_PAGES
-    assert [len(candidates) for candidates in analyzer.selection_calls] == [1, 2]
+    assert [len(candidates) for candidates in analyzer.selection_calls] == [1, 1]
+    assert [
+        candidate.block_id
+        for candidate in analyzer.selection_calls[1]
+    ] == ["title-15"]
     assert [product.model for product in result.products] == ["ECG-C"]
 
 
@@ -449,7 +453,7 @@ def _structural_ir(title_count: int) -> DocumentIR:
 
 
 @pytest.mark.asyncio
-async def test_docx_uses_ten_twenty_then_thirty_structure_windows() -> None:
+async def test_docx_uses_three_disjoint_ten_title_structure_windows() -> None:
     document = replace(
         _document(),
         file_name="ECG产品说明书.docx",
@@ -471,7 +475,15 @@ async def test_docx_uses_ten_twenty_then_thirty_structure_windows() -> None:
 
     assert result.status is ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW
     assert document_repository.updated_page_count is None
-    assert [len(candidates) for candidates in analyzer.selection_calls] == [10, 20, 30]
+    assert [len(candidates) for candidates in analyzer.selection_calls] == [10, 10, 10]
+    assert [
+        candidate.block_id
+        for candidate in analyzer.selection_calls[1]
+    ] == [f"docx-title-{index}" for index in range(11, 21)]
+    assert [
+        candidate.block_id
+        for candidate in analyzer.selection_calls[2]
+    ] == [f"docx-title-{index}" for index in range(21, 31)]
     assert [stage for stage, _ids, _output in analysis_repository.steps] == [
         ProductScopeAnalysisStage.DOCUMENT_TITLE,
         ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
