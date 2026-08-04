@@ -40,6 +40,61 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  redis:
+    image: ${REDIS_IMAGE:?Set REDIS_IMAGE in .env before starting services}
+    pull_policy: never
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env before starting services}",
+      ]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env before starting services}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  mineru:
+    image: ${MINERU_IMAGE:?Set MINERU_IMAGE in .env before starting services}
+    pull_policy: never
+    entrypoint: mineru-api
+    command:
+      [
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+      ]
+    environment:
+      MINERU_MODEL_SOURCE: local
+      MINERU_TOOLS_CONFIG_JSON: /models/mineru.json
+      HF_HUB_OFFLINE: "1"
+      MODELSCOPE_OFFLINE: "1"
+    ports:
+      - "${MINERU_PORT:-8000}:8000"
+    volumes:
+      - ${MINERU_MODEL_DIR:?Set MINERU_MODEL_DIR in .env to the manually downloaded model directory}:/models:ro
+      - ${MINERU_OUTPUT_DIR:?Set MINERU_OUTPUT_DIR in .env to the MinerU output directory}:/output
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   minio_data:
+  redis_data:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -16,17 +17,51 @@ from app.application.ingest_document import (
 from app.domain.ori_document import DocumentFormat, OriDocument
 from app.shared.exceptions import (
     FileTooLargeError,
-    InvalidPdfError,
+    InvalidDocumentError,
     ObjectStorageUnavailableError,
     PersistenceError,
 )
 
 
 PDF_CONTENT_TYPE = "application/pdf"
+DOCX_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
 VALID_PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"
 FIXED_UPLOAD_DATE = datetime(2026, 8, 2, 5, 0, tzinfo=UTC)
 MAX_UPLOAD_SIZE_BYTES = 1024
 UPLOAD_CHUNK_SIZE_BYTES = 8
+
+
+def build_docx_content() -> bytes:
+    """构造不依赖第三方库的最小合法 DOCX 容器。"""
+    destination = io.BytesIO()
+    with zipfile.ZipFile(destination, mode="w") as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+        )
+        archive.writestr(
+            "_rels/.rels",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+        )
+        archive.writestr(
+            "word/document.xml",
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>",
+        )
+    return destination.getvalue()
+
+
+def build_non_docx_zip_content() -> bytes:
+    """构造 ZIP 文件，验证不能仅凭 ZIP 签名当作 DOCX 接收。"""
+    destination = io.BytesIO()
+    with zipfile.ZipFile(destination, mode="w") as archive:
+        archive.writestr("readme.txt", "not an OOXML Word document")
+    return destination.getvalue()
+
+
+VALID_DOCX = build_docx_content()
+NON_DOCX_ZIP = build_non_docx_zip_content()
 
 
 class FakeOriDocumentRepository:
@@ -65,17 +100,31 @@ class FakeOriDocumentRepository:
 class FakeObjectStorage:
     def __init__(self, should_fail: bool = False) -> None:
         self.should_fail = should_fail
-        self.uploads: list[tuple[str, bytes, int]] = []
+        self.uploads: list[tuple[DocumentFormat, str, bytes, int]] = []
 
-    async def put_pdf(
-        self, stream: UploadFile, content_length: int, file_hash: str
+    async def put_document(
+        self,
+        stream: UploadFile,
+        content_length: int,
+        file_hash: str,
+        file_format: DocumentFormat,
     ) -> str:
         if self.should_fail:
             raise ObjectStorageUnavailableError("MinIO is unavailable")
 
-        self.uploads.append((file_hash, await stream.read(), content_length))
+        self.uploads.append(
+            (file_format, file_hash, await stream.read(), content_length)
+        )
         await stream.seek(0)
-        return f"ori-documents/{file_hash[:2]}/{file_hash}.pdf"
+        return f"ori-documents/{file_hash[:2]}/{file_hash}{file_name_suffix(file_format)}"
+
+
+def file_name_suffix(file_format: DocumentFormat) -> str:
+    if file_format is DocumentFormat.PDF:
+        return ".pdf"
+    if file_format is DocumentFormat.DOCX:
+        return ".docx"
+    raise AssertionError(f"Unexpected file format: {file_format}")
 
 
 def make_upload_file(
@@ -126,9 +175,41 @@ async def test_upload_valid_pdf_fills_metadata_except_page_count() -> None:
     assert result.document.page_count is None
     assert storage.uploads == [
         (
+            DocumentFormat.PDF,
             result.document.file_hash,
             VALID_PDF,
             len(VALID_PDF),
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_upload_valid_docx_fills_docx_metadata() -> None:
+    repository = FakeOriDocumentRepository()
+    storage = FakeObjectStorage()
+    handler = build_handler(repository, storage)
+
+    result = await handler.execute(
+        UploadProductDocumentCommand(
+            file=make_upload_file(
+                content=VALID_DOCX,
+                filename="monitor.DOCX",
+                content_type=DOCX_CONTENT_TYPE,
+            )
+        )
+    )
+
+    assert result.created is True
+    assert result.document.file_name == "monitor.DOCX"
+    assert result.document.file_format is DocumentFormat.DOCX
+    assert result.document.file_hash
+    assert result.document.page_count is None
+    assert storage.uploads == [
+        (
+            DocumentFormat.DOCX,
+            result.document.file_hash,
+            VALID_DOCX,
+            len(VALID_DOCX),
         )
     ]
 
@@ -175,13 +256,29 @@ async def test_retrying_identical_file_does_not_create_another_version() -> None
 @pytest.mark.parametrize(
     ("upload_file", "expected_exception"),
     [
-        (make_upload_file(filename="monitor.docx"), InvalidPdfError),
-        (make_upload_file(content_type="application/octet-stream"), InvalidPdfError),
-        (make_upload_file(content=b"not-a-pdf"), InvalidPdfError),
-        (make_upload_file(content=b""), InvalidPdfError),
+        (make_upload_file(filename="monitor.doc"), InvalidDocumentError),
+        (make_upload_file(content_type="application/octet-stream"), InvalidDocumentError),
+        (make_upload_file(content=b"not-a-pdf"), InvalidDocumentError),
+        (make_upload_file(content=b""), InvalidDocumentError),
+        (
+            make_upload_file(
+                content=VALID_PDF,
+                filename="monitor.docx",
+                content_type=DOCX_CONTENT_TYPE,
+            ),
+            InvalidDocumentError,
+        ),
+        (
+            make_upload_file(
+                content=NON_DOCX_ZIP,
+                filename="monitor.docx",
+                content_type=DOCX_CONTENT_TYPE,
+            ),
+            InvalidDocumentError,
+        ),
     ],
 )
-async def test_upload_rejects_invalid_pdf(
+async def test_upload_rejects_invalid_document(
     upload_file: UploadFile, expected_exception: type[Exception]
 ) -> None:
     repository = FakeOriDocumentRepository()

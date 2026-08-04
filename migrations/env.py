@@ -10,6 +10,11 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.infrastructure.db.base import Base
 from app.infrastructure.db.models.ori_document import OriDocumentModel
+from app.infrastructure.db.models.product_document_scope import (
+    ProductScopeAnalysisModel,
+    ProductScopeAnalysisStepModel,
+    ProductScopeHumanReviewModel,
+)
 from app.shared.config import get_settings
 
 

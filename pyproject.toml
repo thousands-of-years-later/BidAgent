@@ -3,6 +3,7 @@ runtime = [
     "alembic==1.18.5",
     "asyncpg==0.31.0",
     "fastapi==0.141.1",
+    "httpx==0.28.1",
     "minio==7.2.20",
     "pydantic-settings==2.14.2",
     "python-multipart==0.0.32",
@@ -13,7 +14,6 @@ runtime = [
 
 test = [
     { include-group = "runtime" },
-    "httpx==0.28.1",
     "pytest==9.1.1",
     "pytest-asyncio==1.4.0",
     "pytest-cov==7.1.0",

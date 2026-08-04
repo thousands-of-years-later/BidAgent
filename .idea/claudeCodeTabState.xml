@@ -7,10 +7,10 @@
           <value>
             <TabSessionState>
               <option name="provider" value="claude" />
-              <option name="sessionId" value="ec8bfaa5-19f9-4345-9dee-e02442f20b66" />
+              <option name="sessionId" value="f4684214-0acc-4ad8-9209-d63218bad677" />
               <option name="cwd" value="D:\BidAgent" />
-              <option name="model" value="claude-sonnet-4-7[1m]" />
-              <option name="permissionMode" value="bypassPermissions" />
+              <option name="model" value="claude-opus-5[1m]" />
+              <option name="permissionMode" value="acceptEdits" />
             </TabSessionState>
           </value>
         </entry>

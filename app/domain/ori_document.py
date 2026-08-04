@@ -7,9 +7,10 @@ from uuid import UUID
 
 
 class DocumentFormat(StrEnum):
-    """产品文档接入边界允许的格式。"""
+    """产品文档接入边界允许的源文件格式。"""
 
     PDF = "PDF"
+    DOCX = "DOCX"
 
 
 @dataclass(frozen=True, slots=True)

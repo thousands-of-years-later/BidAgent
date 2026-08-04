@@ -5,8 +5,12 @@ class DocumentUploadError(Exception):
     """面向调用方的产品文档上传失败基类。"""
 
 
-class InvalidPdfError(DocumentUploadError):
-    """上传内容不是有效 PDF 时抛出。"""
+class InvalidDocumentError(DocumentUploadError):
+    """上传内容不属于受支持且结构有效的文档格式时抛出。"""
+
+
+class InvalidPdfError(InvalidDocumentError):
+    """兼容旧调用方的 PDF 校验异常；新代码应使用 InvalidDocumentError。"""
 
 
 class FileTooLargeError(DocumentUploadError):
@@ -19,3 +23,11 @@ class ObjectStorageUnavailableError(DocumentUploadError):
 
 class PersistenceError(DocumentUploadError):
     """元数据无法持久化时抛出。"""
+
+
+class ProductScopeAnalysisConflictError(Exception):
+    """分析状态或乐观锁版本已被其他请求修改。"""
+
+
+class InvalidProductScopeReviewError(Exception):
+    """人工审核请求不符合当前分析状态。"""

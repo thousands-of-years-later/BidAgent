@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, runtime_checkable
+from uuid import UUID
 
 from app.domain.ori_document import OriDocument
 
@@ -24,3 +25,9 @@ class OriDocumentRepository(Protocol):
 
     async def add(self, document: OriDocument) -> OriDocument:
         """在当前事务内持久化元数据。"""
+
+    async def get_by_id(self, document_id: UUID) -> OriDocument | None:
+        """按内部文档版本 ID 查询源文档。"""
+
+    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
+        """MinerU 成功解析全文后回填确定的物理页数。"""

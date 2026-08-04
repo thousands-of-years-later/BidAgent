@@ -7,6 +7,7 @@ from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, Unique
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.db.base import Base
+from app.domain.ori_document import DocumentFormat
 from app.shared.constants import (
     DOCUMENT_FORMAT_MAX_LENGTH,
     MAX_FILE_NAME_LENGTH,
@@ -15,12 +16,20 @@ from app.shared.constants import (
 )
 
 
+SUPPORTED_DOCUMENT_FORMAT_SQL_VALUES = ", ".join(
+    f"'{file_format.value}'" for file_format in DocumentFormat
+)
+
+
 class OriDocumentModel(Base):
-    """原始产品 PDF 版本的持久化表示。"""
+    """原始产品文档版本的持久化表示。"""
 
     __tablename__ = "ori_documents"
     __table_args__ = (
-        CheckConstraint("file_format = 'PDF'", name="ck_ori_documents_file_format_pdf"),
+        CheckConstraint(
+            f"file_format IN ({SUPPORTED_DOCUMENT_FORMAT_SQL_VALUES})",
+            name="ck_ori_documents_file_format_supported",
+        ),
         CheckConstraint("version >= 1", name="ck_ori_documents_version_positive"),
         CheckConstraint(
             "page_count IS NULL OR page_count >= 0",

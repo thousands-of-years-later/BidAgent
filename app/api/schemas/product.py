@@ -6,10 +6,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from app.domain.ori_document import DocumentFormat, OriDocument
+from app.domain.product_document_scope import ProductScopeAnalysisStatus
 
 
 class OriDocumentResponse(BaseModel):
-    """已上传原始产品文档的公开元数据。"""
+    """已上传 PDF 或 DOCX 原始产品文档的公开元数据。"""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -32,3 +33,11 @@ class OriDocumentResponse(BaseModel):
             upload_date=document.upload_date,
             page_count=document.page_count,
         )
+
+
+class ProductDocumentUploadResponse(OriDocumentResponse):
+    """上传元数据及自动创建的异步分析任务提示。"""
+
+    analysis_id: UUID
+    analysis_status: ProductScopeAnalysisStatus
+    message: str

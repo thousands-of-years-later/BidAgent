@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,6 +72,29 @@ class SqlAlchemyOriDocumentRepository:
         except SQLAlchemyError as error:
             raise PersistenceError("Product document metadata save failed") from error
         return self._to_domain(model)
+
+    async def get_by_id(self, document_id: UUID) -> OriDocument | None:
+        statement = select(OriDocumentModel).where(OriDocumentModel.id == document_id)
+        try:
+            async with self._session.begin():
+                model = await self._session.scalar(statement)
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product document lookup by id failed") from error
+        return self._to_domain(model) if model is not None else None
+
+    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
+        statement = (
+            update(OriDocumentModel)
+            .where(OriDocumentModel.id == document_id)
+            .values(page_count=page_count)
+        )
+        try:
+            async with self._session.begin():
+                result = await self._session.execute(statement)
+                if result.rowcount != 1:
+                    raise PersistenceError("Product document does not exist")
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product document page count update failed") from error
 
     @staticmethod
     def _to_domain(model: OriDocumentModel) -> OriDocument:

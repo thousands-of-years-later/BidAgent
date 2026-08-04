@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+import pytest
+
+from app.agents.product_scope_output_schemas import (
+    CandidateSelectionOutput,
+    EvidenceCandidate,
+    ProductExtractionOutput,
+    SelectedEvidenceCandidate,
+)
+from app.application.classify_product_document_scope import (
+    RunProductScopeAnalysisHandler,
+    StartProductScopeAnalysisHandler,
+)
+from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.domain.document_ir import (
+    DocumentBlock,
+    DocumentBlockSource,
+    DocumentBlockType,
+    DocumentIR,
+    DocumentPage,
+)
+from app.domain.ori_document import DocumentFormat, OriDocument
+from app.domain.product_document_scope import (
+    ProductIdentity,
+    ProductScopeAnalysis,
+    ProductScopeAnalysisStage,
+    ProductScopeAnalysisStatus,
+    ProductScopeDecision,
+)
+
+
+NOW = datetime(2026, 8, 4, 4, 0, tzinfo=UTC)
+
+
+def _output(
+    decision: ProductScopeDecision,
+    models: tuple[str, ...] = (),
+    evidence: tuple[str, ...] = (),
+) -> ProductExtractionOutput:
+    return ProductExtractionOutput(
+        decision=decision,
+        products=[{"model": model} for model in models],
+        evidence_block_ids=list(evidence),
+        reason="测试输出",
+    )
+
+
+def _document(document_id: UUID | None = None) -> OriDocument:
+    return OriDocument(
+        id=document_id or uuid4(),
+        file_name="ECG产品说明书.pdf",
+        file_format=DocumentFormat.PDF,
+        file_hash="a" * 64,
+        version=1,
+        upload_date=NOW,
+        page_count=None,
+        object_key="ori-documents/aa/source.pdf",
+    )
+
+
+def _ir(page_count: int) -> DocumentIR:
+    pages: list[DocumentPage] = []
+    for page_number in range(1, page_count + 1):
+        blocks: tuple[DocumentBlock, ...] = ()
+        if page_number in {1, 15}:
+            block_id = f"title-{page_number}"
+            blocks = (
+                DocumentBlock(
+                    id=block_id,
+                    type=DocumentBlockType.TITLE,
+                    text=f"第{page_number}页产品型号",
+                    level=1,
+                    bbox=None,
+                    source=DocumentBlockSource(
+                        artifact="content_list.json",
+                        json_pointer=f"/{block_id}",
+                        mineru_page_idx=page_number - 1,
+                    ),
+                ),
+                DocumentBlock(
+                    id=f"body-{page_number}",
+                    type=DocumentBlockType.TEXT,
+                    text=f"第{page_number}页正文",
+                    bbox=None,
+                    source=DocumentBlockSource(
+                        artifact="content_list.json",
+                        json_pointer=f"/body-{page_number}",
+                        mineru_page_idx=page_number - 1,
+                    ),
+                ),
+            )
+        pages.append(
+            DocumentPage(
+                physical_page_number=page_number,
+                printed_page_label=str(page_number),
+                blocks=blocks,
+            )
+        )
+    return DocumentIR(
+        schema_version="1.0",
+        document_id="doc",
+        parser_name="MinerU",
+        parser_version="3.4.4",
+        parser_backend="pipeline",
+        pages=tuple(pages),
+    )
+
+
+class FakeDocumentRepository:
+    def __init__(self, document: OriDocument) -> None:
+        self.document = document
+        self.updated_page_count: int | None = None
+
+    async def get_by_id(self, document_id: UUID) -> OriDocument | None:
+        return self.document if self.document.id == document_id else None
+
+    async def update_page_count(self, document_id: UUID, page_count: int) -> None:
+        assert document_id == self.document.id
+        self.updated_page_count = page_count
+
+
+class FakeAnalysisRepository:
+    def __init__(self, document_id: UUID) -> None:
+        self.analysis = ProductScopeAnalysis(
+            id=uuid4(),
+            document_id=document_id,
+            status=ProductScopeAnalysisStatus.QUEUED,
+            version=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        self.steps: list[
+            tuple[ProductScopeAnalysisStage, list[str], ProductExtractionOutput]
+        ] = []
+        self.status_history: list[ProductScopeAnalysisStatus] = []
+
+    def _replace(self, **updates: object) -> ProductScopeAnalysis:
+        self.analysis = self.analysis.model_copy(
+            update={
+                **updates,
+                "version": self.analysis.version + 1,
+                "updated_at": NOW,
+            }
+        )
+        return self.analysis
+
+    async def create_or_get(self, document_id: UUID) -> ProductScopeAnalysis:
+        assert document_id == self.analysis.document_id
+        return self.analysis
+
+    async def get_by_id(self, analysis_id: UUID) -> ProductScopeAnalysis | None:
+        return self.analysis if analysis_id == self.analysis.id else None
+
+    async def set_status(
+        self, analysis_id: UUID, status: ProductScopeAnalysisStatus
+    ) -> ProductScopeAnalysis:
+        assert analysis_id == self.analysis.id
+        self.status_history.append(status)
+        return self._replace(status=status)
+
+    async def save_parse_artifacts(
+        self, analysis_id: UUID, artifacts: ParsedDocumentArtifacts
+    ) -> ProductScopeAnalysis:
+        return self._replace(
+            page_count=artifacts.document_ir.page_count,
+            middle_json_object_key=artifacts.middle_json_object_key,
+            content_list_object_key=artifacts.content_list_object_key,
+            document_ir_object_key=artifacts.document_ir_object_key,
+        )
+
+    async def record_step(
+        self,
+        analysis_id: UUID,
+        stage: ProductScopeAnalysisStage,
+        candidate_block_ids: list[str],
+        output: ProductExtractionOutput,
+    ) -> None:
+        self.steps.append((stage, candidate_block_ids, output))
+
+    async def complete(
+        self,
+        analysis_id: UUID,
+        stage: ProductScopeAnalysisStage,
+        output: ProductExtractionOutput,
+    ) -> ProductScopeAnalysis:
+        products = tuple(
+            ProductIdentity(name=product.name, model=product.model)
+            for product in output.products
+        )
+        return self._replace(
+            status=ProductScopeAnalysisStatus.COMPLETED,
+            machine_decision=output.decision,
+            final_decision=output.decision,
+            products=products,
+            source_stage=stage,
+        )
+
+    async def require_human_review(self, analysis_id: UUID) -> ProductScopeAnalysis:
+        return self._replace(
+            status=ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW,
+            machine_decision=ProductScopeDecision.UNKNOWN,
+            final_decision=ProductScopeDecision.UNKNOWN,
+        )
+
+
+class FakeParser:
+    def __init__(self, document_ir: DocumentIR) -> None:
+        self.document_ir = document_ir
+        self.calls = 0
+
+    async def parse(self, document: OriDocument) -> ParsedDocumentArtifacts:
+        self.calls += 1
+        return ParsedDocumentArtifacts(
+            document_ir=self.document_ir,
+            middle_json_object_key="analyses/middle.json",
+            content_list_object_key="analyses/content_list.json",
+            document_ir_object_key="analyses/document_ir.json",
+        )
+
+
+class FakeAnalyzer:
+    def __init__(
+        self,
+        *,
+        title_output: ProductExtractionOutput,
+        select: callable,
+        extraction_by_heading: dict[str, ProductExtractionOutput] | None = None,
+    ) -> None:
+        self.title_output = title_output
+        self.select = select
+        self.extraction_by_heading = extraction_by_heading or {}
+        self.selection_calls: list[list[EvidenceCandidate]] = []
+
+    async def judge_document_title(self, document_title: str) -> ProductExtractionOutput:
+        assert document_title == "ECG产品说明书"
+        return self.title_output
+
+    async def select_evidence_candidates(
+        self, candidates: list[EvidenceCandidate]
+    ) -> CandidateSelectionOutput:
+        self.selection_calls.append(candidates)
+        return self.select(candidates)
+
+    async def extract_product_identities(
+        self,
+        *,
+        heading: str,
+        content: str,
+        block_ids: tuple[str, ...],
+    ) -> ProductExtractionOutput:
+        return self.extraction_by_heading[heading]
+
+
+def _none_selected(candidates: list[EvidenceCandidate]) -> CandidateSelectionOutput:
+    return CandidateSelectionOutput(selected=[], reason="没有可用候选")
+
+
+@pytest.mark.asyncio
+async def test_start_is_idempotent_for_uploaded_document() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    handler = StartProductScopeAnalysisHandler(
+        document_repository, analysis_repository
+    )
+
+    first = await handler.execute(document.id)
+    second = await handler.execute(document.id)
+
+    assert second.id == first.id
+    assert second.status is ProductScopeAnalysisStatus.QUEUED
+
+
+@pytest.mark.asyncio
+async def test_title_conclusion_completes_without_mineru() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_ir(20))
+    analyzer = FakeAnalyzer(
+        title_output=_output(
+            ProductScopeDecision.SINGLE,
+            ("ECG-1000",),
+            ("document-title",),
+        ),
+        select=_none_selected,
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.COMPLETED
+    assert result.source_stage is ProductScopeAnalysisStage.DOCUMENT_TITLE
+    assert [product.model for product in result.products] == ["ECG-1000"]
+    assert parser.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_first_ten_page_title_can_complete_after_title_is_unknown() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_ir(20))
+
+    def select_first(candidates: list[EvidenceCandidate]) -> CandidateSelectionOutput:
+        candidate = candidates[0]
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=candidate.block_id,
+                    block_type=candidate.block_type,
+                )
+            ],
+            reason="产品型号标题",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_first,
+        extraction_by_heading={
+            "第1页产品型号": _output(
+                ProductScopeDecision.MULTIPLE,
+                ("ECG-A", "ECG-B"),
+                ("title-1", "body-1"),
+            )
+        },
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.COMPLETED
+    assert result.source_stage is ProductScopeAnalysisStage.FIRST_10_PAGES
+    assert document_repository.updated_page_count == 20
+    assert len(analyzer.selection_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_first_twenty_reuses_full_window_and_can_complete() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_ir(20))
+
+    def select_new_candidate(
+        candidates: list[EvidenceCandidate],
+    ) -> CandidateSelectionOutput:
+        if len(candidates) == 1:
+            return _none_selected(candidates)
+        candidate = candidates[-1]
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=candidate.block_id,
+                    block_type=candidate.block_type,
+                )
+            ],
+            reason="第15页出现型号汇总",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_new_candidate,
+        extraction_by_heading={
+            "第15页产品型号": _output(
+                ProductScopeDecision.SINGLE,
+                ("ECG-C",),
+                ("title-15", "body-15"),
+            )
+        },
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.source_stage is ProductScopeAnalysisStage.FIRST_20_PAGES
+    assert [len(candidates) for candidates in analyzer.selection_calls] == [1, 2]
+    assert [product.model for product in result.products] == ["ECG-C"]
+
+
+@pytest.mark.asyncio
+async def test_document_under_ten_pages_goes_directly_to_human_after_full_document() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_ir(8))
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=_none_selected,
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW
+    assert result.machine_decision is ProductScopeDecision.UNKNOWN
+    assert len(analyzer.selection_calls) == 1
