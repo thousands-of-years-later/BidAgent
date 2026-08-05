@@ -16,7 +16,7 @@ from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
 
 DOCX_PARSER_NAME = "python-docx"
-DOCX_PARSER_VERSION = "1.0"
+DOCX_PARSER_VERSION = "1.1"
 DOCX_PARSER_BACKEND = "ooxml"
 DOCX_DOCUMENT_IR_SCHEMA_VERSION = "2.0"
 DOCX_ARTIFACT_PREFIX = "product-scope"

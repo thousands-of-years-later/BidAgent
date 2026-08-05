@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.agents.product_scope_output_schemas import ProductExtractionOutput
+from app.agents.product_scope_output_schemas import (
+    CandidateSelectionOutput,
+    ProductExtractionOutput,
+    SelectedEvidenceCandidate,
+)
+from app.domain.document_ir import DocumentBlockType
 from app.domain.product_document_scope import ProductScopeDecision
 
 
@@ -59,3 +64,30 @@ def test_single_requires_exactly_one_name_or_model() -> None:
 def test_invalid_decision_product_combinations_are_rejected(payload: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         ProductExtractionOutput.model_validate(payload)
+
+
+def test_candidate_selection_rejects_more_than_three_candidates() -> None:
+    with pytest.raises(ValidationError):
+        CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=f"title-{index}",
+                    block_type=DocumentBlockType.TITLE,
+                )
+                for index in range(1, 5)
+            ],
+            reason="候选数量超过每轮上限",
+        )
+
+
+def test_candidate_selection_rejects_duplicate_candidates() -> None:
+    selected_candidate = SelectedEvidenceCandidate(
+        block_id="title-1",
+        block_type=DocumentBlockType.TITLE,
+    )
+
+    with pytest.raises(ValidationError, match="distinct"):
+        CandidateSelectionOutput(
+            selected=[selected_candidate, selected_candidate],
+            reason="重复选择同一候选",
+        )

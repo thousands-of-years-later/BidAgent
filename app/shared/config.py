@@ -16,7 +16,6 @@ from app.shared.constants import (
     DEFAULT_DEEPSEEK_BASE_URL,
     DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
     DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
-    DEFAULT_DEEPSEEK_CHUNK_OVERLAP_CHARACTERS,
     DEFAULT_DEEPSEEK_MAX_RETRIES,
     DEFAULT_DEEPSEEK_MODEL,
     DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
@@ -153,11 +152,6 @@ class Settings(BaseSettings):
         default=DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
         validation_alias="DEEPSEEK_MAX_INPUT_CHARACTERS",
         gt=0,
-    )
-    deepseek_chunk_overlap_characters: int = Field(
-        default=DEFAULT_DEEPSEEK_CHUNK_OVERLAP_CHARACTERS,
-        validation_alias="DEEPSEEK_CHUNK_OVERLAP_CHARACTERS",
-        ge=0,
     )
     scope_worker_poll_interval_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,

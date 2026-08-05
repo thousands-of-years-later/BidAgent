@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import logging
 from pathlib import PurePath
 from uuid import UUID
 
 from app.agents.product_scope_output_schemas import (
     EvidenceCandidate,
-    ExtractedProductIdentity,
     ProductExtractionOutput,
 )
 from app.application.ports.document_parser import DocumentParser
@@ -29,13 +29,14 @@ FIRST_ANALYSIS_PAGE_NUMBER = 1
 FIRST_ANALYSIS_PAGE_LIMIT = 10
 SECOND_ANALYSIS_PAGE_NUMBER = FIRST_ANALYSIS_PAGE_LIMIT + 1
 SECOND_ANALYSIS_PAGE_LIMIT = 20
-FIRST_STRUCTURE_TITLE_NUMBER = 1
-FIRST_STRUCTURE_TITLE_LIMIT = 10
-SECOND_STRUCTURE_TITLE_NUMBER = FIRST_STRUCTURE_TITLE_LIMIT + 1
-SECOND_STRUCTURE_TITLE_LIMIT = 20
-THIRD_STRUCTURE_TITLE_NUMBER = SECOND_STRUCTURE_TITLE_LIMIT + 1
-THIRD_STRUCTURE_TITLE_LIMIT = 30
+FIRST_STRUCTURE_NUMBER = 1
+FIRST_STRUCTURE_LIMIT = 10
+SECOND_STRUCTURE_NUMBER = FIRST_STRUCTURE_LIMIT + 1
+SECOND_STRUCTURE_LIMIT = 20
+THIRD_STRUCTURE_NUMBER = SECOND_STRUCTURE_LIMIT + 1
+THIRD_STRUCTURE_LIMIT = 30
 DOCUMENT_TITLE_EVIDENCE_ID = "document-title"
+LOGGER = logging.getLogger(__name__)
 
 
 class ProductDocumentNotFoundError(Exception):
@@ -172,34 +173,30 @@ class RunProductScopeAnalysisHandler:
     ) -> ProductScopeAnalysis:
         windows = (
             (
-                FIRST_STRUCTURE_TITLE_NUMBER,
-                FIRST_STRUCTURE_TITLE_LIMIT,
-                True,
+                FIRST_STRUCTURE_NUMBER,
+                FIRST_STRUCTURE_LIMIT,
                 ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_10_STRUCTURE_ANALYZING,
             ),
             (
-                SECOND_STRUCTURE_TITLE_NUMBER,
-                SECOND_STRUCTURE_TITLE_LIMIT,
-                False,
+                SECOND_STRUCTURE_NUMBER,
+                SECOND_STRUCTURE_LIMIT,
                 ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_20_STRUCTURE_ANALYZING,
             ),
             (
-                THIRD_STRUCTURE_TITLE_NUMBER,
-                THIRD_STRUCTURE_TITLE_LIMIT,
-                False,
+                THIRD_STRUCTURE_NUMBER,
+                THIRD_STRUCTURE_LIMIT,
                 ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS,
                 ProductScopeAnalysisStatus.FIRST_30_STRUCTURE_ANALYZING,
             ),
         )
-        for first_title_number, last_title_number, include_indexes, stage, status in windows:
+        for first_structure_number, last_structure_number, stage, status in windows:
             output = await self._analyze_structural_window(
                 analysis_id=analysis_id,
                 evidence_builder=evidence_builder,
-                first_title_number=first_title_number,
-                last_title_number=last_title_number,
-                include_indexes=include_indexes,
+                first_structure_number=first_structure_number,
+                last_structure_number=last_structure_number,
                 stage=stage,
                 status=status,
             )
@@ -209,7 +206,9 @@ class RunProductScopeAnalysisHandler:
                     stage,
                     output,
                 )
-            if not evidence_builder.has_more_structural_titles(last_title_number):
+            if not evidence_builder.has_more_structural_candidates(
+                last_structure_number
+            ):
                 return await self._analysis_repository.require_human_review(analysis_id)
         return await self._analysis_repository.require_human_review(analysis_id)
 
@@ -241,17 +240,15 @@ class RunProductScopeAnalysisHandler:
         *,
         analysis_id: UUID,
         evidence_builder: ScopeEvidenceBuilder,
-        first_title_number: int,
-        last_title_number: int,
-        include_indexes: bool,
+        first_structure_number: int,
+        last_structure_number: int,
         stage: ProductScopeAnalysisStage,
         status: ProductScopeAnalysisStatus,
     ) -> ProductExtractionOutput:
         await self._analysis_repository.set_status(analysis_id, status)
-        candidates = evidence_builder.collect_candidates_for_title_range(
-            first_title_number=first_title_number,
-            last_title_number=last_title_number,
-            include_indexes=include_indexes,
+        candidates = evidence_builder.collect_candidates_for_structure_range(
+            first_structure_number=first_structure_number,
+            last_structure_number=last_structure_number,
         )
         return await self._analyze_candidates(
             analysis_id=analysis_id,
@@ -289,7 +286,6 @@ class RunProductScopeAnalysisHandler:
         if len(selected) != len(selection.selected):
             raise ValueError("LLM selected an evidence candidate outside the whitelist")
 
-        outputs: list[ProductExtractionOutput] = []
         for candidate in selected:
             try:
                 evidence = (
@@ -297,24 +293,41 @@ class RunProductScopeAnalysisHandler:
                     if candidate.block_type is DocumentBlockType.TITLE
                     else evidence_builder.build_index_evidence(candidate.block_id)
                 )
-            except ValueError:
-                # 页码映射不确定属于证据不足，不得把不可靠页码交给 LLM。
-                continue
-            outputs.append(
-                await self._analyzer.extract_product_identities(
-                    heading=evidence.heading,
-                    content=evidence.content,
-                    block_ids=evidence.block_ids,
+            except ValueError as error:
+                # 页码或 DOCX 静态目录目标不确定都属于证据不足；日志只记录
+                # 内部块 ID 与异常类型，不暴露原始文档文本。
+                LOGGER.warning(
+                    "Skipped unresolved product scope evidence",
+                    extra={
+                        "analysis_id": str(analysis_id),
+                        "block_id": candidate.block_id,
+                        "error_type": type(error).__name__,
+                    },
                 )
+                continue
+            output = await self._analyzer.extract_product_identities(
+                heading=evidence.heading,
+                content=evidence.content,
+                block_ids=evidence.block_ids,
             )
-        merged = self._merge_outputs(outputs)
+            # selected 已按 LLM 给出的优先级排列。首个包含具体产品的结论
+            # 直接结束当前窗口和整个分析，不再发送低优先级候选的正文。
+            if self._is_conclusive(output):
+                await self._analysis_repository.record_step(
+                    analysis_id,
+                    stage,
+                    [candidate.block_id for candidate in selected],
+                    output,
+                )
+                return output
+        output = self._unknown("选中证据无法确定产品数量")
         await self._analysis_repository.record_step(
             analysis_id,
             stage,
             [candidate.block_id for candidate in selected],
-            merged,
+            output,
         )
-        return merged
+        return output
 
     @staticmethod
     def _title_from_file_name(file_name: str) -> str:
@@ -324,38 +337,6 @@ class RunProductScopeAnalysisHandler:
     @staticmethod
     def _is_conclusive(output: ProductExtractionOutput) -> bool:
         return output.decision is not ProductScopeDecision.UNKNOWN
-
-    @classmethod
-    def _merge_outputs(
-        cls, outputs: list[ProductExtractionOutput]
-    ) -> ProductExtractionOutput:
-        conclusive = [output for output in outputs if cls._is_conclusive(output)]
-        if not conclusive:
-            return cls._unknown("选中证据无法确定产品数量")
-        decisions = {output.decision for output in conclusive}
-        if len(decisions) != 1:
-            return cls._unknown("不同证据对产品数量的结论冲突")
-
-        products_by_key: dict[str, ExtractedProductIdentity] = {}
-        evidence_ids: list[str] = []
-        for output in conclusive:
-            for product in output.products:
-                products_by_key.setdefault(product.normalized_key(), product)
-            for evidence_id in output.evidence_block_ids:
-                if evidence_id not in evidence_ids:
-                    evidence_ids.append(evidence_id)
-        decision = next(iter(decisions))
-        products = list(products_by_key.values())
-        if decision is ProductScopeDecision.SINGLE and len(products) != 1:
-            return cls._unknown("多个单产品证据指向不同产品")
-        if decision is ProductScopeDecision.MULTIPLE and len(products) < 2:
-            return cls._unknown("多型号结论没有至少两个不同产品标识")
-        return ProductExtractionOutput(
-            decision=decision,
-            products=products,
-            evidence_block_ids=evidence_ids,
-            reason="合并所有一致的有效证据",
-        )
 
     @staticmethod
     def _unknown(reason: str) -> ProductExtractionOutput:

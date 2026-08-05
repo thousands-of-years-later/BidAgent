@@ -14,9 +14,9 @@ from app.domain.document_ir import (
 )
 
 
-PRIMARY_TITLE_LIMIT = 10
-EXPANDED_TITLE_LIMIT = 20
-FINAL_TITLE_LIMIT = 30
+PRIMARY_STRUCTURE_LIMIT = 10
+EXPANDED_STRUCTURE_LIMIT = 20
+FINAL_STRUCTURE_LIMIT = 30
 
 
 def _docx_document(
@@ -71,54 +71,129 @@ def _docx_document(
     )
 
 
-def test_docx_candidate_windows_use_disjoint_title_ranges() -> None:
-    builder = ScopeEvidenceBuilder(_docx_document(title_count=31, include_index=True))
+def _docx_document_with_mixed_candidates(candidate_count: int) -> DocumentIR:
+    """构造目录项与正文标题交错的结构候选，验证窗口按统一文档顺序计数。"""
+    candidate_types = tuple(
+        DocumentBlockType.INDEX if position % 2 else DocumentBlockType.TITLE
+        for position in range(1, candidate_count + 1)
+    )
+    return _docx_document_with_candidate_types(candidate_types)
 
-    primary = builder.collect_candidates_for_title_range(
-        first_title_number=1,
-        last_title_number=PRIMARY_TITLE_LIMIT,
-        include_indexes=True,
-    )
-    expanded = builder.collect_candidates_for_title_range(
-        first_title_number=PRIMARY_TITLE_LIMIT + 1,
-        last_title_number=EXPANDED_TITLE_LIMIT,
-        include_indexes=False,
-    )
-    final = builder.collect_candidates_for_title_range(
-        first_title_number=EXPANDED_TITLE_LIMIT + 1,
-        last_title_number=FINAL_TITLE_LIMIT,
-        include_indexes=False,
-    )
 
-    assert [candidate.block_id for candidate in primary] == [
-        "index-model",
-        *(f"title-{index}" for index in range(1, PRIMARY_TITLE_LIMIT + 1)),
-    ]
-    assert [candidate.block_id for candidate in expanded] == [
-        f"title-{index}"
-        for index in range(PRIMARY_TITLE_LIMIT + 1, EXPANDED_TITLE_LIMIT + 1)
-    ]
-    assert [candidate.block_id for candidate in final] == [
-        f"title-{index}"
-        for index in range(EXPANDED_TITLE_LIMIT + 1, FINAL_TITLE_LIMIT + 1)
-    ]
+def _docx_document_with_candidate_types(
+    candidate_types: tuple[DocumentBlockType, ...],
+) -> DocumentIR:
+    pages = tuple(
+        DocumentPage(
+            document_order=position,
+            physical_page_number=None,
+            blocks=(
+                DocumentBlock(
+                    id=f"candidate-{position}",
+                    type=candidate_type,
+                    text=f"第{position}个结构候选",
+                    level=1 if candidate_type is DocumentBlockType.TITLE else None,
+                    source=DocumentBlockSource(
+                        artifact="word/document.xml",
+                        locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                        source_pointer=f"/w:document/w:body/w:p[{position}]",
+                    ),
+                ),
+            ),
+        )
+        for position, candidate_type in enumerate(candidate_types, start=1)
+    )
+    return DocumentIR(
+        schema_version="2.0",
+        document_id="docx-mixed-candidates",
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=pages,
+    )
 
 
 @pytest.mark.parametrize(
-    ("first_title_number", "last_title_number"),
-    ((0, PRIMARY_TITLE_LIMIT), (EXPANDED_TITLE_LIMIT, PRIMARY_TITLE_LIMIT)),
+    "candidate_type",
+    (DocumentBlockType.INDEX, DocumentBlockType.TITLE),
 )
-def test_docx_candidate_windows_reject_invalid_title_ranges(
-    first_title_number: int,
-    last_title_number: int,
+def test_docx_candidate_window_limits_single_candidate_type(
+    candidate_type: DocumentBlockType,
 ) -> None:
-    builder = ScopeEvidenceBuilder(_docx_document(title_count=PRIMARY_TITLE_LIMIT))
+    candidate_count = PRIMARY_STRUCTURE_LIMIT + 1
+    builder = ScopeEvidenceBuilder(
+        _docx_document_with_candidate_types((candidate_type,) * candidate_count)
+    )
 
-    with pytest.raises(ValueError, match="title range"):
-        builder.collect_candidates_for_title_range(
-            first_title_number=first_title_number,
-            last_title_number=last_title_number,
-            include_indexes=False,
+    candidates = builder.collect_candidates_for_structure_range(
+        first_structure_number=1,
+        last_structure_number=PRIMARY_STRUCTURE_LIMIT,
+    )
+
+    assert len(candidates) == PRIMARY_STRUCTURE_LIMIT
+    assert all(candidate.block_type is candidate_type for candidate in candidates)
+    assert builder.has_more_structural_candidates(PRIMARY_STRUCTURE_LIMIT)
+    assert not builder.has_more_structural_candidates(candidate_count)
+
+
+def test_docx_candidate_windows_use_disjoint_mixed_structure_ranges() -> None:
+    builder = ScopeEvidenceBuilder(_docx_document_with_mixed_candidates(31))
+
+    primary = builder.collect_candidates_for_structure_range(
+        first_structure_number=1,
+        last_structure_number=PRIMARY_STRUCTURE_LIMIT,
+    )
+    expanded = builder.collect_candidates_for_structure_range(
+        first_structure_number=PRIMARY_STRUCTURE_LIMIT + 1,
+        last_structure_number=EXPANDED_STRUCTURE_LIMIT,
+    )
+    final = builder.collect_candidates_for_structure_range(
+        first_structure_number=EXPANDED_STRUCTURE_LIMIT + 1,
+        last_structure_number=FINAL_STRUCTURE_LIMIT,
+    )
+
+    assert [candidate.block_id for candidate in primary] == [
+        f"candidate-{position}" for position in range(1, PRIMARY_STRUCTURE_LIMIT + 1)
+    ]
+    assert [candidate.block_id for candidate in expanded] == [
+        f"candidate-{position}"
+        for position in range(
+            PRIMARY_STRUCTURE_LIMIT + 1,
+            EXPANDED_STRUCTURE_LIMIT + 1,
+        )
+    ]
+    assert [candidate.block_id for candidate in final] == [
+        f"candidate-{position}"
+        for position in range(
+            EXPANDED_STRUCTURE_LIMIT + 1,
+            FINAL_STRUCTURE_LIMIT + 1,
+        )
+    ]
+    assert [candidate.block_type for candidate in primary] == [
+        DocumentBlockType.INDEX,
+        DocumentBlockType.TITLE,
+    ] * 5
+    assert builder.has_more_structural_candidates(FINAL_STRUCTURE_LIMIT)
+
+
+@pytest.mark.parametrize(
+    ("first_structure_number", "last_structure_number"),
+    (
+        (0, PRIMARY_STRUCTURE_LIMIT),
+        (EXPANDED_STRUCTURE_LIMIT, PRIMARY_STRUCTURE_LIMIT),
+    ),
+)
+def test_docx_candidate_windows_reject_invalid_structure_ranges(
+    first_structure_number: int,
+    last_structure_number: int,
+) -> None:
+    builder = ScopeEvidenceBuilder(_docx_document(title_count=PRIMARY_STRUCTURE_LIMIT))
+
+    with pytest.raises(ValueError, match="structural candidate range"):
+        builder.collect_candidates_for_structure_range(
+            first_structure_number=first_structure_number,
+            last_structure_number=last_structure_number,
         )
 
 
@@ -180,3 +255,113 @@ def test_docx_index_uses_bookmark_target_without_inventing_a_page_number() -> No
     assert evidence.content == "Supported model: ECG-A"
     assert evidence.block_ids == ("index-model", "title-model", "body-model")
     assert evidence.target_physical_pages == ()
+
+
+def test_static_docx_index_uses_unique_normalized_title_target() -> None:
+    """静态目录没有书签时，只允许规范化后唯一匹配的正文标题作为证据。"""
+    document = DocumentIR(
+        schema_version="2.0",
+        document_id="docx-static-index",
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    DocumentBlock(
+                        id="index-specification",
+                        type=DocumentBlockType.INDEX,
+                        text="A 产品规格",
+                        source=DocumentBlockSource(
+                            artifact="word/document.xml",
+                            locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                            source_pointer="/w:document/w:body/w:p[1]",
+                        ),
+                    ),
+                    DocumentBlock(
+                        id="title-specification",
+                        type=DocumentBlockType.TITLE,
+                        text="Ａ　产品规格",
+                        level=1,
+                        source=DocumentBlockSource(
+                            artifact="word/document.xml",
+                            locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                            source_pointer="/w:document/w:body/w:p[2]",
+                        ),
+                    ),
+                    DocumentBlock(
+                        id="body-specification",
+                        type=DocumentBlockType.TEXT,
+                        text="适用型号：iM50、iM60、iM70、iM80。",
+                        source=DocumentBlockSource(
+                            artifact="word/document.xml",
+                            locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+                            source_pointer="/w:document/w:body/w:p[3]",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    evidence = ScopeEvidenceBuilder(document).build_index_evidence(
+        "index-specification"
+    )
+
+    assert evidence.heading == "A 产品规格"
+    assert evidence.content == "适用型号：iM50、iM60、iM70、iM80。"
+    assert evidence.block_ids == (
+        "index-specification",
+        "title-specification",
+        "body-specification",
+    )
+
+
+def test_static_docx_index_rejects_ambiguous_title_targets() -> None:
+    source = DocumentBlockSource(
+        artifact="word/document.xml",
+        locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+        source_pointer="/w:document/w:body/w:p[1]",
+    )
+    document = DocumentIR(
+        schema_version="2.0",
+        document_id="docx-ambiguous-index",
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    DocumentBlock(
+                        id="index-model",
+                        type=DocumentBlockType.INDEX,
+                        text="产品规格",
+                        source=source,
+                    ),
+                    DocumentBlock(
+                        id="title-model-1",
+                        type=DocumentBlockType.TITLE,
+                        text="产品规格",
+                        level=1,
+                        source=source,
+                    ),
+                    DocumentBlock(
+                        id="title-model-2",
+                        type=DocumentBlockType.TITLE,
+                        text="产品规格",
+                        level=1,
+                        source=source,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="static index must map to exactly one title"):
+        ScopeEvidenceBuilder(document).build_index_evidence("index-model")

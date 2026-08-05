@@ -60,5 +60,9 @@ async def test_parser_uses_structural_units_without_persisting_fake_page_count()
     assert artifacts.middle_json_object_key is None
     assert artifacts.content_list_object_key is None
     assert artifacts.document_ir.parser_name == "python-docx"
+    assert artifacts.document_ir.parser_version == "1.1"
+    assert artifacts.document_ir_object_key == (
+        f"product-scope/{document_id}/docx-ooxml-1.1/document_ir-v2.0.json"
+    )
     assert len(artifacts.document_ir.pages) == 2
     assert artifacts.document_ir.pages[0].physical_page_number is None

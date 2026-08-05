@@ -9,6 +9,8 @@ from app.domain.product_document_scope import ProductScopeDecision
 
 
 IDENTITY_WHITESPACE_PATTERN = re.compile(r"\s+")
+# 每轮候选筛选最多返回 3 个候选；数组中的顺序即正文判断优先级。
+MAX_EVIDENCE_CANDIDATE_SELECTION_COUNT = 3
 
 
 class ExtractedProductIdentity(BaseModel):
@@ -97,5 +99,17 @@ class CandidateSelectionOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    selected: list[SelectedEvidenceCandidate]
+    selected: list[SelectedEvidenceCandidate] = Field(
+        max_length=MAX_EVIDENCE_CANDIDATE_SELECTION_COUNT
+    )
     reason: str
+
+    @model_validator(mode="after")
+    def require_distinct_selected_candidates(self) -> "CandidateSelectionOutput":
+        """同一候选只能占用一个优先级，避免重复发送相同正文。"""
+        selected_keys = {
+            (candidate.block_id, candidate.block_type) for candidate in self.selected
+        }
+        if len(selected_keys) != len(self.selected):
+            raise ValueError("selected evidence candidates must be distinct")
+        return self

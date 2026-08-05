@@ -11,6 +11,7 @@ from pydantic import BaseModel, SecretStr
 from app.agents.product_scope_output_schemas import (
     CandidateSelectionOutput,
     EvidenceCandidate,
+    MAX_EVIDENCE_CANDIDATE_SELECTION_COUNT,
     ProductExtractionOutput,
 )
 from app.agents.product_scope_prompts import (
@@ -22,7 +23,6 @@ from app.agents.product_scope_prompts import (
     build_title_user_prompt,
 )
 from app.shared.constants import (
-    DEFAULT_DEEPSEEK_CHUNK_OVERLAP_CHARACTERS,
     DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
     DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
     DEFAULT_DEEPSEEK_MAX_RETRIES,
@@ -59,10 +59,7 @@ class DeepSeekProductScopeAnalyzer:
         retry_backoff_seconds: float = DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
         max_output_tokens: int = DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
         max_input_characters: int = DEFAULT_DEEPSEEK_MAX_INPUT_CHARACTERS,
-        chunk_overlap_characters: int = DEFAULT_DEEPSEEK_CHUNK_OVERLAP_CHARACTERS,
     ) -> None:
-        if chunk_overlap_characters >= max_input_characters:
-            raise ValueError("LLM chunk overlap must be smaller than the chunk size")
         self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self._api_key = api_key
         self._model = model
@@ -72,7 +69,6 @@ class DeepSeekProductScopeAnalyzer:
         self._retry_backoff_seconds = retry_backoff_seconds
         self._max_output_tokens = max_output_tokens
         self._max_input_characters = max_input_characters
-        self._chunk_overlap_characters = chunk_overlap_characters
 
     async def judge_document_title(self, document_title: str) -> ProductExtractionOutput:
         return await self._request_json(
@@ -104,13 +100,19 @@ class DeepSeekProductScopeAnalyzer:
                 raise ValueError(
                     "LLM selected an evidence block outside the input whitelist"
                 )
+            required_candidate_count = min(
+                len(candidate_batch),
+                MAX_EVIDENCE_CANDIDATE_SELECTION_COUNT,
+            )
+            if len(output.selected) != required_candidate_count:
+                raise ValueError("LLM did not return required evidence candidate count")
             for selected in output.selected:
                 if selected not in combined_selected:
                     combined_selected.append(selected)
             if output.reason:
                 reasons.append(output.reason)
         return CandidateSelectionOutput(
-            selected=combined_selected,
+            selected=combined_selected[:MAX_EVIDENCE_CANDIDATE_SELECTION_COUNT],
             reason="；".join(reasons) or "没有选中候选",
         )
 
@@ -121,25 +123,18 @@ class DeepSeekProductScopeAnalyzer:
         content: str,
         block_ids: tuple[str, ...],
     ) -> ProductExtractionOutput:
-        outputs: list[ProductExtractionOutput] = []
-        for content_chunk in self._content_chunks(content):
-            output = await self._request_json(
-                system_prompt=EXTRACTION_SYSTEM_PROMPT,
-                user_prompt=build_extraction_user_prompt(
-                    heading, content_chunk, block_ids
-                ),
-                output_type=ProductExtractionOutput,
-            )
-            allowed_block_ids = set(block_ids)
-            if any(
-                evidence_id not in allowed_block_ids
-                for evidence_id in output.evidence_block_ids
-            ):
-                raise ValueError(
-                    "LLM returned an evidence block outside the input whitelist"
-                )
-            outputs.append(output)
-        return self._merge_chunk_outputs(outputs)
+        output = await self._request_json(
+            system_prompt=EXTRACTION_SYSTEM_PROMPT,
+            user_prompt=build_extraction_user_prompt(heading, content, block_ids),
+            output_type=ProductExtractionOutput,
+        )
+        allowed_block_ids = set(block_ids)
+        if any(
+            evidence_id not in allowed_block_ids
+            for evidence_id in output.evidence_block_ids
+        ):
+            raise ValueError("LLM returned an evidence block outside the input whitelist")
+        return output
 
     def _candidate_batches(
         self,
@@ -159,62 +154,6 @@ class DeepSeekProductScopeAnalyzer:
             batches.append(current_batch)
         return batches
 
-    def _content_chunks(self, content: str) -> list[str]:
-        if len(content) <= self._max_input_characters:
-            return [content]
-        chunks: list[str] = []
-        start = 0
-        while start < len(content):
-            end = min(start + self._max_input_characters, len(content))
-            chunks.append(content[start:end])
-            if end == len(content):
-                break
-            start = end - self._chunk_overlap_characters
-        return chunks
-
-    @staticmethod
-    def _merge_chunk_outputs(
-        outputs: list[ProductExtractionOutput],
-    ) -> ProductExtractionOutput:
-        products_by_key = {}
-        evidence_ids: list[str] = []
-        for output in outputs:
-            if output.decision.value == "UNKNOWN":
-                continue
-            for product in output.products:
-                products_by_key.setdefault(product.normalized_key(), product)
-            for evidence_id in output.evidence_block_ids:
-                if evidence_id not in evidence_ids:
-                    evidence_ids.append(evidence_id)
-        products = list(products_by_key.values())
-        if not products:
-            return ProductExtractionOutput(
-                decision="UNKNOWN",
-                products=[],
-                evidence_block_ids=[],
-                reason="所有正文分片均无法确定产品数量",
-            )
-        if len(products) == 1:
-            return ProductExtractionOutput(
-                decision="SINGLE",
-                products=products,
-                evidence_block_ids=evidence_ids,
-                reason="所有正文分片合并后只有一个产品标识",
-            )
-        if any(product.model is None for product in products):
-            return ProductExtractionOutput(
-                decision="UNKNOWN",
-                products=[],
-                evidence_block_ids=[],
-                reason="多个正文分片没有提取到完整的具体型号",
-            )
-        return ProductExtractionOutput(
-            decision="MULTIPLE",
-            products=products,
-            evidence_block_ids=evidence_ids,
-            reason="多个正文分片合并后存在多个不同具体型号",
-        )
-
     async def _request_json(
         self,
         *,
@@ -227,7 +166,10 @@ class DeepSeekProductScopeAnalyzer:
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {
+                    "role": "user",
+                    "content": self._truncate_user_prompt(user_prompt),
+                },
             ],
             "response_format": {"type": "json_object"},
             "thinking": {"type": "disabled"},
@@ -264,6 +206,10 @@ class DeepSeekProductScopeAnalyzer:
         if last_error is None:
             raise RuntimeError("DeepSeek request failed without an error")
         raise last_error
+
+    def _truncate_user_prompt(self, user_prompt: str) -> str:
+        """按单次请求上限截断动态用户提示词，避免任何调用路径绕过限制。"""
+        return user_prompt[: self._max_input_characters]
 
     @staticmethod
     def _parse_json_response(

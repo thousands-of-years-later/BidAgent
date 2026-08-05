@@ -17,6 +17,8 @@ BOOKMARK_NAME = "monitoring-models"
 TABLE_HEADER = "型号"
 TABLE_VALUE = "IM70"
 DIRECT_OUTLINE_LEVEL = "1"
+STATIC_TOC_FIRST_HEADING = "A 产品规格"
+STATIC_TOC_SECOND_HEADING = "A.1 监护仪类型"
 
 
 def _build_docx_with_toc_and_content() -> io.BytesIO:
@@ -53,6 +55,44 @@ def _build_docx_with_toc_and_content() -> io.BytesIO:
     document.save(stream)
     stream.seek(0)
     return stream
+
+
+def _save_document(document: Document) -> io.BytesIO:
+    """把测试文档保存到内存，避免测试依赖工作区外的真实说明书。"""
+    stream = io.BytesIO()
+    document.save(stream)
+    stream.seek(0)
+    return stream
+
+
+def _build_docx_with_static_paragraph_toc() -> io.BytesIO:
+    """模拟 PDF 转 DOCX 后目录域丢失、仅剩点线和页码的目录。"""
+    document = Document()
+    document.add_paragraph("目 录")
+    document.add_paragraph(f"{STATIC_TOC_FIRST_HEADING} .......... 146")
+    document.add_paragraph(f"{STATIC_TOC_SECOND_HEADING} .......... 146")
+    document.add_heading(STATIC_TOC_FIRST_HEADING, level=1)
+    document.add_paragraph("适用型号：iM50、iM60、iM70、iM80。")
+    document.add_heading(STATIC_TOC_SECOND_HEADING, level=2)
+    return _save_document(document)
+
+
+def _build_docx_with_static_table_toc() -> io.BytesIO:
+    """模拟目录被转换为表格，编号、标题和页码分别位于不同单元格。"""
+    document = Document()
+    document.add_paragraph("目录")
+    document.add_paragraph("精选")
+    table = document.add_table(rows=2, cols=3)
+    table.cell(0, 0).text = "1.1"
+    table.cell(0, 1).text = "产品简介及系统要求................"
+    table.cell(0, 2).text = "3"
+    table.cell(1, 0).text = "1.2"
+    table.cell(1, 1).text = "产品功能特性......................"
+    table.cell(1, 2).text = "3"
+    document.add_heading("1.1产品简介及系统要求", level=1)
+    document.add_paragraph("系统支持 ECG-A 与 ECG-B。")
+    document.add_heading("1.2产品功能特性", level=1)
+    return _save_document(document)
 
 
 def test_extracts_toc_heading_body_and_table_in_document_order() -> None:
@@ -127,3 +167,57 @@ def test_extracts_direct_outline_and_short_numbered_headings_without_lists() -> 
     assert extraction.blocks[0].level == 2
     assert extraction.blocks[1].level == 2
     assert extraction.blocks[2].text == body.text
+
+
+def test_extracts_static_paragraph_toc_entries_as_individual_indexes() -> None:
+    extraction = DocxOOXMLExtractor().extract(_build_docx_with_static_paragraph_toc())
+
+    assert [block.type for block in extraction.blocks] == [
+        DocumentBlockType.TEXT,
+        DocumentBlockType.INDEX,
+        DocumentBlockType.INDEX,
+        DocumentBlockType.TITLE,
+        DocumentBlockType.TEXT,
+        DocumentBlockType.TITLE,
+    ]
+    assert [block.text for block in extraction.blocks[1:3]] == [
+        STATIC_TOC_FIRST_HEADING,
+        STATIC_TOC_SECOND_HEADING,
+    ]
+    assert all(block.target_bookmark is None for block in extraction.blocks[1:3])
+
+
+def test_extracts_each_static_table_toc_row_with_its_own_source_path() -> None:
+    extraction = DocxOOXMLExtractor().extract(_build_docx_with_static_table_toc())
+
+    index_blocks = [
+        block for block in extraction.blocks if block.type is DocumentBlockType.INDEX
+    ]
+    assert [block.text for block in index_blocks] == [
+        "1.1 产品简介及系统要求",
+        "1.2 产品功能特性",
+    ]
+    assert index_blocks[0].source.source_pointer.endswith("/w:tr[1]")
+    assert index_blocks[1].source.source_pointer.endswith("/w:tr[2]")
+    assert DocumentBlockType.TABLE not in {
+        block.type for block in extraction.blocks
+    }
+
+
+def test_does_not_treat_dotted_body_text_as_toc_without_explicit_marker() -> None:
+    document = Document()
+    document.add_paragraph("校准结果................ 3")
+
+    extraction = DocxOOXMLExtractor().extract(_save_document(document))
+
+    assert extraction.blocks[0].type is DocumentBlockType.TEXT
+
+
+def test_recognizes_localized_chinese_toc_style_name() -> None:
+    document = Document()
+    toc_style = document.styles.add_style("目录 1", WD_STYLE_TYPE.PARAGRAPH)
+    document.add_paragraph("产品规格", style=toc_style)
+
+    extraction = DocxOOXMLExtractor().extract(_save_document(document))
+
+    assert extraction.blocks[0].type is DocumentBlockType.INDEX

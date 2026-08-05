@@ -65,11 +65,15 @@ def _document(document_id: UUID | None = None) -> OriDocument:
     )
 
 
-def _ir(page_count: int) -> DocumentIR:
+def _ir(
+    page_count: int,
+    *,
+    title_page_numbers: frozenset[int] = frozenset({1, 15}),
+) -> DocumentIR:
     pages: list[DocumentPage] = []
     for page_number in range(1, page_count + 1):
         blocks: tuple[DocumentBlock, ...] = ()
-        if page_number in {1, 15}:
+        if page_number in title_page_numbers:
             block_id = f"title-{page_number}"
             blocks = (
                 DocumentBlock(
@@ -241,6 +245,7 @@ class FakeAnalyzer:
         self.select = select
         self.extraction_by_heading = extraction_by_heading or {}
         self.selection_calls: list[list[EvidenceCandidate]] = []
+        self.extraction_calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     async def judge_document_title(self, document_title: str) -> ProductExtractionOutput:
         assert document_title == "ECG产品说明书"
@@ -259,6 +264,7 @@ class FakeAnalyzer:
         content: str,
         block_ids: tuple[str, ...],
     ) -> ProductExtractionOutput:
+        self.extraction_calls.append((heading, content, block_ids))
         return self.extraction_by_heading[heading]
 
 
@@ -351,6 +357,131 @@ async def test_first_ten_page_title_can_complete_after_title_is_unknown() -> Non
 
 
 @pytest.mark.asyncio
+async def test_priority_candidates_stop_after_first_concrete_product() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(
+        _ir(20, title_page_numbers=frozenset({1, 2, 3, 15}))
+    )
+
+    def select_by_priority(
+        candidates: list[EvidenceCandidate],
+    ) -> CandidateSelectionOutput:
+        assert [candidate.block_id for candidate in candidates] == [
+            "title-1",
+            "title-2",
+            "title-3",
+        ]
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id="title-2",
+                    block_type=DocumentBlockType.TITLE,
+                ),
+                SelectedEvidenceCandidate(
+                    block_id="title-1",
+                    block_type=DocumentBlockType.TITLE,
+                ),
+                SelectedEvidenceCandidate(
+                    block_id="title-3",
+                    block_type=DocumentBlockType.TITLE,
+                ),
+            ],
+            reason="按产品型号可能性排序",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_by_priority,
+        extraction_by_heading={
+            "第2页产品型号": _output(ProductScopeDecision.UNKNOWN),
+            "第1页产品型号": _output(
+                ProductScopeDecision.SINGLE,
+                ("ECG-A",),
+                ("title-1", "body-1"),
+            ),
+            "第3页产品型号": _output(
+                ProductScopeDecision.MULTIPLE,
+                ("ECG-B", "ECG-C"),
+                ("title-3", "body-3"),
+            ),
+        },
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.COMPLETED
+    assert result.source_stage is ProductScopeAnalysisStage.FIRST_10_PAGES
+    assert [product.model for product in result.products] == ["ECG-A"]
+    assert [heading for heading, _content, _ids in analyzer.extraction_calls] == [
+        "第2页产品型号",
+        "第1页产品型号",
+    ]
+    assert len(analyzer.selection_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_all_priority_candidates_unknown_before_next_window() -> None:
+    document = _document()
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(
+        _ir(20, title_page_numbers=frozenset({1, 2, 3, 15}))
+    )
+
+    def select_candidates(
+        candidates: list[EvidenceCandidate],
+    ) -> CandidateSelectionOutput:
+        selected_ids = (
+            ("title-1", "title-2", "title-3")
+            if candidates[0].block_id == "title-1"
+            else ("title-15",)
+        )
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=block_id,
+                    block_type=DocumentBlockType.TITLE,
+                )
+                for block_id in selected_ids
+            ],
+            reason="按优先级选择候选",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_candidates,
+        extraction_by_heading={
+            "第1页产品型号": _output(ProductScopeDecision.UNKNOWN),
+            "第2页产品型号": _output(ProductScopeDecision.UNKNOWN),
+            "第3页产品型号": _output(ProductScopeDecision.UNKNOWN),
+            "第15页产品型号": _output(
+                ProductScopeDecision.SINGLE,
+                ("ECG-D",),
+                ("title-15", "body-15"),
+            ),
+        },
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.source_stage is ProductScopeAnalysisStage.FIRST_20_PAGES
+    assert [heading for heading, _content, _ids in analyzer.extraction_calls] == [
+        "第1页产品型号",
+        "第2页产品型号",
+        "第3页产品型号",
+        "第15页产品型号",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_first_twenty_uses_only_new_page_window_and_can_complete() -> None:
     document = _document()
     document_repository = FakeDocumentRepository(document)
@@ -420,17 +551,21 @@ async def test_document_under_ten_pages_goes_directly_to_human_after_full_docume
     assert len(analyzer.selection_calls) == 1
 
 
-def _structural_ir(title_count: int) -> DocumentIR:
+def _structural_ir(candidate_count: int) -> DocumentIR:
     pages = tuple(
         DocumentPage(
             document_order=index,
             physical_page_number=None,
             blocks=(
                 DocumentBlock(
-                    id=f"docx-title-{index}",
-                    type=DocumentBlockType.TITLE,
-                    text=f"DOCX第{index}章",
-                    level=1,
+                    id=f"docx-candidate-{index}",
+                    type=(
+                        DocumentBlockType.INDEX
+                        if index % 2
+                        else DocumentBlockType.TITLE
+                    ),
+                    text=f"DOCX第{index}个结构候选",
+                    level=1 if index % 2 == 0 else None,
                     source=DocumentBlockSource(
                         artifact="word/document.xml",
                         locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
@@ -439,7 +574,7 @@ def _structural_ir(title_count: int) -> DocumentIR:
                 ),
             ),
         )
-        for index in range(1, title_count + 1)
+        for index in range(1, candidate_count + 1)
     )
     return DocumentIR(
         schema_version="2.0",
@@ -452,8 +587,51 @@ def _structural_ir(title_count: int) -> DocumentIR:
     )
 
 
+def _structural_ir_with_static_index() -> DocumentIR:
+    source = DocumentBlockSource(
+        artifact="word/document.xml",
+        locator_kind=DocumentSourceLocatorKind.OOXML_PATH,
+        source_pointer="/w:document/w:body/w:p[1]",
+    )
+    return DocumentIR(
+        schema_version="2.0",
+        document_id="docx-static-index",
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    DocumentBlock(
+                        id="docx-index-specification",
+                        type=DocumentBlockType.INDEX,
+                        text="A 产品规格",
+                        source=source,
+                    ),
+                    DocumentBlock(
+                        id="docx-title-specification",
+                        type=DocumentBlockType.TITLE,
+                        text="A 产品规格",
+                        level=1,
+                        source=source,
+                    ),
+                    DocumentBlock(
+                        id="docx-body-specification",
+                        type=DocumentBlockType.TEXT,
+                        text="适用型号：iM50、iM60、iM70、iM80。",
+                        source=source,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
 @pytest.mark.asyncio
-async def test_docx_uses_three_disjoint_ten_title_structure_windows() -> None:
+async def test_docx_uses_three_disjoint_ten_candidate_structure_windows() -> None:
     document = replace(
         _document(),
         file_name="ECG产品说明书.docx",
@@ -478,15 +656,158 @@ async def test_docx_uses_three_disjoint_ten_title_structure_windows() -> None:
     assert [len(candidates) for candidates in analyzer.selection_calls] == [10, 10, 10]
     assert [
         candidate.block_id
+        for candidate in analyzer.selection_calls[0]
+    ] == [f"docx-candidate-{index}" for index in range(1, 11)]
+    assert [
+        candidate.block_id
         for candidate in analyzer.selection_calls[1]
-    ] == [f"docx-title-{index}" for index in range(11, 21)]
+    ] == [f"docx-candidate-{index}" for index in range(11, 21)]
     assert [
         candidate.block_id
         for candidate in analyzer.selection_calls[2]
-    ] == [f"docx-title-{index}" for index in range(21, 31)]
+    ] == [f"docx-candidate-{index}" for index in range(21, 31)]
+    assert [
+        candidate.block_type
+        for candidate in analyzer.selection_calls[0]
+    ] == [DocumentBlockType.INDEX, DocumentBlockType.TITLE] * 5
     assert [stage for stage, _ids, _output in analysis_repository.steps] == [
         ProductScopeAnalysisStage.DOCUMENT_TITLE,
         ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS,
         ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS,
         ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS,
     ]
+
+
+@pytest.mark.asyncio
+async def test_docx_static_index_is_sent_to_both_llm_stages() -> None:
+    document = replace(
+        _document(),
+        file_name="ECG产品说明书.docx",
+        file_format=DocumentFormat.DOCX,
+        object_key="ori-documents/aa/source.docx",
+    )
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    parser = FakeParser(_structural_ir_with_static_index())
+
+    def select_static_index(
+        candidates: list[EvidenceCandidate],
+    ) -> CandidateSelectionOutput:
+        assert [candidate.block_id for candidate in candidates] == [
+            "docx-index-specification",
+            "docx-title-specification",
+        ]
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=candidates[0].block_id,
+                    block_type=candidates[0].block_type,
+                )
+            ],
+            reason="目录中的产品规格章节",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_static_index,
+        extraction_by_heading={
+            "A 产品规格": _output(
+                ProductScopeDecision.MULTIPLE,
+                ("iM50", "iM60", "iM70", "iM80"),
+                (
+                    "docx-index-specification",
+                    "docx-title-specification",
+                    "docx-body-specification",
+                ),
+            )
+        },
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.COMPLETED
+    assert result.source_stage is ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS
+    assert analyzer.extraction_calls == [
+        (
+            "A 产品规格",
+            "适用型号：iM50、iM60、iM70、iM80。",
+            (
+                "docx-index-specification",
+                "docx-title-specification",
+                "docx-body-specification",
+            ),
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_static_index_is_logged_without_calling_extraction_llm(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = replace(
+        _document(),
+        file_name="ECG产品说明书.docx",
+        file_format=DocumentFormat.DOCX,
+        object_key="ori-documents/aa/source.docx",
+    )
+    document_repository = FakeDocumentRepository(document)
+    analysis_repository = FakeAnalysisRepository(document.id)
+    resolved_ir = _structural_ir_with_static_index()
+    index_block = resolved_ir.pages[0].blocks[0].model_copy(
+        update={"text": "不存在的目录标题"}
+    )
+    unresolved_ir = resolved_ir.model_copy(
+        update={
+            "pages": (
+                resolved_ir.pages[0].model_copy(
+                    update={
+                        "blocks": (
+                            index_block,
+                            *resolved_ir.pages[0].blocks[1:],
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    parser = FakeParser(unresolved_ir)
+
+    def select_unresolved_index(
+        candidates: list[EvidenceCandidate],
+    ) -> CandidateSelectionOutput:
+        return CandidateSelectionOutput(
+            selected=[
+                SelectedEvidenceCandidate(
+                    block_id=candidates[0].block_id,
+                    block_type=candidates[0].block_type,
+                )
+            ],
+            reason="测试无法定位的目录",
+        )
+
+    analyzer = FakeAnalyzer(
+        title_output=_output(ProductScopeDecision.UNKNOWN),
+        select=select_unresolved_index,
+    )
+    handler = RunProductScopeAnalysisHandler(
+        document_repository, analysis_repository, parser, analyzer
+    )
+    caplog.set_level(
+        "WARNING",
+        logger="app.application.classify_product_document_scope",
+    )
+
+    result = await handler.execute(analysis_repository.analysis.id)
+
+    assert result.status is ProductScopeAnalysisStatus.NEEDS_HUMAN_REVIEW
+    assert analyzer.extraction_calls == []
+    warning = next(
+        record
+        for record in caplog.records
+        if record.message == "Skipped unresolved product scope evidence"
+    )
+    assert warning.block_id == "docx-index-specification"
+    assert warning.error_type == "ValueError"

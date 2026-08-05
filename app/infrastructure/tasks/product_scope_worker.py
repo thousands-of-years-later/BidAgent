@@ -171,7 +171,6 @@ def build_product_scope_worker(settings: Settings) -> ProductScopeWorker:
         retry_backoff_seconds=settings.deepseek_retry_backoff_seconds,
         max_output_tokens=settings.deepseek_max_output_tokens,
         max_input_characters=settings.deepseek_max_input_characters,
-        chunk_overlap_characters=settings.deepseek_chunk_overlap_characters,
     )
     return ProductScopeWorker(
         session_factory=get_session_factory(),

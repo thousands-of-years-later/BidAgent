@@ -1,15 +1,17 @@
 """产品文档单产品/多型号判定的端到端测试。
 
 上传真实 PDF 或 DOCX，在进程内执行完整判定流水线，并把解析出的产品
-名称/型号打印到控制台，便于人工核对。
+名称/型号、以及 LLM 选中标题/目录后发送给 LLM 的正文打印到控制台，
+便于人工核对。判定结果中还会打印该文件消耗的 DeepSeek token
+（输入/输出/合计，并按调用用途分组）。
 
 PDF 与 DOCX 是两个独立测试（test_upload_pdf_and_print_parsed_products /
 test_upload_docx_and_print_parsed_products），各自读取格式专用环境变量，
 按文档格式使用不同的解析器与证据窗口：
 - PDF：MinerU 解析，增量物理页窗口（标题 → 第1–10页 → 第11–20页）；
-- DOCX：本地 python-docx 与 OOXML 解析器，标题结构窗口
-  （标题 → 目录+标题1–10 → 标题11–20 → 标题21–30），不依赖 MinerU 的
-  Office 后端。
+- DOCX：本地 python-docx 与 OOXML 解析器，把目录项和正文标题按文档顺序
+  合并为结构候选（标题 → 候选1–10 → 候选11–20 → 候选21–30），不依赖
+  MinerU 的 Office 后端。
 
 运行前提（与 doc/产品文档型号判定.md 一致）：
 - PostgreSQL、MinIO、MinerU 已启动，数据库迁移已执行；
@@ -47,6 +49,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers, UploadFile
@@ -55,16 +58,16 @@ from app.application.classify_product_document_scope import (
     DOCUMENT_TITLE_EVIDENCE_ID,
     FIRST_ANALYSIS_PAGE_LIMIT,
     FIRST_ANALYSIS_PAGE_NUMBER,
-    FIRST_STRUCTURE_TITLE_LIMIT,
-    FIRST_STRUCTURE_TITLE_NUMBER,
+    FIRST_STRUCTURE_LIMIT,
+    FIRST_STRUCTURE_NUMBER,
     RunProductScopeAnalysisHandler,
     SECOND_ANALYSIS_PAGE_LIMIT,
     SECOND_ANALYSIS_PAGE_NUMBER,
-    SECOND_STRUCTURE_TITLE_LIMIT,
-    SECOND_STRUCTURE_TITLE_NUMBER,
+    SECOND_STRUCTURE_LIMIT,
+    SECOND_STRUCTURE_NUMBER,
     StartProductScopeAnalysisHandler,
-    THIRD_STRUCTURE_TITLE_LIMIT,
-    THIRD_STRUCTURE_TITLE_NUMBER,
+    THIRD_STRUCTURE_LIMIT,
+    THIRD_STRUCTURE_NUMBER,
 )
 from app.application.ingest_document import (
     UploadProductDocumentCommand,
@@ -72,6 +75,8 @@ from app.application.ingest_document import (
 )
 from app.application.ports.document_parser import DocumentParser
 from app.application.ports.object_storage import ObjectStorage
+from app.business.product_parsing.scope_evidence_builder import ScopeEvidenceBuilder
+from app.domain.document_ir import DocumentBlockType, DocumentIR
 from app.domain.product_document_scope import (
     ProductScopeAnalysis,
     ProductScopeAnalysisStage,
@@ -89,7 +94,10 @@ from app.infrastructure.db.repositories.product_scope_analysis_repository import
 )
 from app.infrastructure.db.session import get_session_factory
 from app.infrastructure.llm.deepseek_product_scope_analyzer import (
+    CandidateSelectionOutput,
     DeepSeekProductScopeAnalyzer,
+    EvidenceCandidate,
+    ProductExtractionOutput,
 )
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
 from app.infrastructure.parsing.docx_document_parser import DocxDocumentParser
@@ -118,9 +126,9 @@ STAGE_DISPLAY_NAMES = {
     ProductScopeAnalysisStage.DOCUMENT_TITLE: "标题判定",
     ProductScopeAnalysisStage.FIRST_10_PAGES: "前10页",
     ProductScopeAnalysisStage.FIRST_20_PAGES: "前20页",
-    ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS: "前10个标题结构",
-    ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS: "前20个标题结构",
-    ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: "前30个标题结构",
+    ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS: "前10个结构候选",
+    ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS: "前20个结构候选",
+    ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: "前30个结构候选",
     ProductScopeAnalysisStage.HUMAN_REVIEW: "人工复核",
 }
 # 与 ScopeEvidenceBuilder 的增量窗口规则保持一致，用于重建实际发送给 LLM
@@ -135,21 +143,18 @@ PAGE_WINDOW_BY_STAGE = {
         SECOND_ANALYSIS_PAGE_LIMIT,
     ),
 }
-STRUCTURE_TITLE_WINDOW_BY_STAGE = {
+STRUCTURE_WINDOW_BY_STAGE = {
     ProductScopeAnalysisStage.FIRST_10_STRUCTURE_UNITS: (
-        FIRST_STRUCTURE_TITLE_NUMBER,
-        FIRST_STRUCTURE_TITLE_LIMIT,
-        True,
+        FIRST_STRUCTURE_NUMBER,
+        FIRST_STRUCTURE_LIMIT,
     ),
     ProductScopeAnalysisStage.FIRST_20_STRUCTURE_UNITS: (
-        SECOND_STRUCTURE_TITLE_NUMBER,
-        SECOND_STRUCTURE_TITLE_LIMIT,
-        False,
+        SECOND_STRUCTURE_NUMBER,
+        SECOND_STRUCTURE_LIMIT,
     ),
     ProductScopeAnalysisStage.FIRST_30_STRUCTURE_UNITS: (
-        THIRD_STRUCTURE_TITLE_NUMBER,
-        THIRD_STRUCTURE_TITLE_LIMIT,
-        False,
+        THIRD_STRUCTURE_NUMBER,
+        THIRD_STRUCTURE_LIMIT,
     ),
 }
 
@@ -171,6 +176,104 @@ pytestmark = [
 ]
 
 
+class TokenUsageCollector:
+    """累计一次文件判定流水线消耗的 DeepSeek token。
+
+    数据来自每次成功响应体的 ``usage`` 字段（官方计费口径）；
+    重试失败等不含 usage 的响应不计入统计。
+    """
+
+    def __init__(self) -> None:
+        self._records: list[tuple[str, int, int]] = []
+
+    def record(self, *, purpose: str, prompt_tokens: int, completion_tokens: int) -> None:
+        self._records.append((purpose, prompt_tokens, completion_tokens))
+
+    @property
+    def call_count(self) -> int:
+        return len(self._records)
+
+    @property
+    def prompt_tokens(self) -> int:
+        return sum(record[1] for record in self._records)
+
+    @property
+    def completion_tokens(self) -> int:
+        return sum(record[2] for record in self._records)
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def per_purpose_summary(self) -> list[tuple[str, int, int, int]]:
+        """按调用用途汇总为 (用途, 调用次数, 输入token, 输出token)。"""
+        grouped: dict[str, list[int]] = {}
+        for purpose, prompt_tokens, completion_tokens in self._records:
+            counts = grouped.setdefault(purpose, [0, 0, 0])
+            counts[0] += 1
+            counts[1] += prompt_tokens
+            counts[2] += completion_tokens
+        return [(purpose, *counts) for purpose, counts in grouped.items()]
+
+
+class TokenCountingDeepSeekAnalyzer(DeepSeekProductScopeAnalyzer):
+    """在原始分析器上统计每次 DeepSeek 调用的 token 用量。
+
+    流水线对 LLM 的调用是顺序执行的，因此用"当前调用用途"标签区分
+    各次响应属于标题判定、候选选择还是正文提取。
+    """
+
+    def __init__(self, collector: TokenUsageCollector, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self._collector = collector
+        self._current_purpose = "未知调用"
+
+    async def judge_document_title(
+        self, document_title: str
+    ) -> ProductExtractionOutput:
+        self._current_purpose = "标题判定"
+        return await super().judge_document_title(document_title)
+
+    async def select_evidence_candidates(
+        self, candidates: list[EvidenceCandidate]
+    ) -> CandidateSelectionOutput:
+        self._current_purpose = "候选选择"
+        return await super().select_evidence_candidates(candidates)
+
+    async def extract_product_identities(
+        self,
+        *,
+        heading: str,
+        content: str,
+        block_ids: tuple[str, ...],
+    ) -> ProductExtractionOutput:
+        self._current_purpose = "正文提取"
+        return await super().extract_product_identities(
+            heading=heading,
+            content=content,
+            block_ids=block_ids,
+        )
+
+    async def _post(self, payload: dict[str, object]) -> httpx.Response:
+        response = await super()._post(payload)
+        self._record_usage(response)
+        return response
+
+    def _record_usage(self, response: httpx.Response) -> None:
+        try:
+            body = response.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return
+        usage = body.get("usage")
+        if not isinstance(usage, dict):
+            return
+        self._collector.record(
+            purpose=self._current_purpose,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+        )
+
+
 class TestProductDocumentScopeE2E:
     """PDF 与 DOCX 分开执行完整判定流水线，在控制台输出解析结果。"""
 
@@ -185,7 +288,7 @@ class TestProductDocumentScopeE2E:
         asyncio.run(_run_pdf_e2e(document_path, settings))
 
     def test_upload_docx_and_print_parsed_products(self) -> None:
-        """DOCX 端到端：目录+标题1–10 → 标题11–20 → 标题21–30。"""
+        """DOCX 端到端：按文档顺序提交三个十个结构候选窗口。"""
         document_path = _document_path_for_extension(DOCX_FILE_EXTENSION)
         if document_path is None:
             pytest.skip("Set PRODUCT_SCOPE_TEST_DOCX to a real DOCX path")
@@ -229,7 +332,7 @@ async def _run_docx_e2e(document_path: Path, settings: Settings) -> None:
         media_type=DOCX_MEDIA_TYPE,
         settings=settings,
         parser=parser,
-        pipeline_description="标题 → 目录+标题1–10 → 标题11–20 → 标题21–30",
+        pipeline_description="标题 → 结构候选1–10 → 候选11–20 → 候选21–30",
         requires_mineru=False,
         page_label=None,
     )
@@ -248,7 +351,9 @@ async def _run_analysis(
     """上传、创建任务、执行流水线并打印最终产品结论。"""
     session_factory = get_session_factory()
     storage = build_minio_object_storage(settings)
-    analyzer = DeepSeekProductScopeAnalyzer(
+    token_usage = TokenUsageCollector()
+    analyzer = TokenCountingDeepSeekAnalyzer(
+        collector=token_usage,
         base_url=settings.deepseek_base_url,
         api_key=settings.deepseek_api_key,
         model=settings.deepseek_model,
@@ -257,7 +362,6 @@ async def _run_analysis(
         retry_backoff_seconds=settings.deepseek_retry_backoff_seconds,
         max_output_tokens=settings.deepseek_max_output_tokens,
         max_input_characters=settings.deepseek_max_input_characters,
-        chunk_overlap_characters=settings.deepseek_chunk_overlap_characters,
     )
 
     _print_header(document_path, requires_mineru)
@@ -366,7 +470,7 @@ async def _run_analysis(
         )
     if result is None:
         raise AssertionError("分析记录意外丢失")
-    _print_result(result, elapsed_seconds, page_label)
+    _print_result(result, elapsed_seconds, page_label, token_usage)
     await _print_llm_selected_evidence(
         session_factory=session_factory,
         analysis_id=analysis.id,
@@ -405,6 +509,7 @@ def _print_result(
     result: ProductScopeAnalysis,
     elapsed_seconds: float,
     page_label: str | None,
+    token_usage: TokenUsageCollector,
 ) -> None:
     _print_separator()
     _print("判定结果")
@@ -432,6 +537,21 @@ def _print_result(
     else:
         _print("    （无）")
     _print(f"  耗时: {elapsed_seconds:.1f} 秒")
+    if token_usage.call_count:
+        _print(
+            f"  消耗 Token: 调用 {token_usage.call_count} 次，"
+            f"输入 {token_usage.prompt_tokens} / 输出 {token_usage.completion_tokens}"
+            f" / 合计 {token_usage.total_tokens}"
+        )
+        for purpose, count, prompt_tokens, completion_tokens in (
+            token_usage.per_purpose_summary()
+        ):
+            _print(
+                f"    {purpose}: {count} 次, "
+                f"输入 {prompt_tokens} / 输出 {completion_tokens}"
+            )
+    else:
+        _print("  消耗 Token: 未获取到 usage（响应缺少计费字段）")
     _print("排障信息")
     _print(f"  analysis_id: {result.id}")
     _print(f"  document_id: {result.document_id}")
@@ -453,7 +573,7 @@ async def _print_llm_selected_evidence(
     storage: ObjectStorage,
     document_ir_object_key: str | None,
 ) -> None:
-    """打印各阶段发送给 LLM 的标题/目录候选集及选定结果（每个阶段只显示最新一次尝试）。"""
+    """打印各阶段发送给 LLM 的标题/目录候选集、选定结果，以及选中标题/目录对应的正文（每个阶段只显示最新一次尝试）。"""
     async with session_factory() as session:
         steps = (
             await session.execute(
@@ -473,7 +593,9 @@ async def _print_llm_selected_evidence(
         # 记录已按 attempt_number 升序，后覆盖即为该阶段最新一次尝试。
         latest_by_stage[step.stage] = step
 
-    block_texts = await _load_block_texts(storage, document_ir_object_key)
+    raw_document_ir = await _load_document_ir_json(storage, document_ir_object_key)
+    block_texts = _block_texts_from_ir(raw_document_ir)
+    document_ir = _parse_document_ir(raw_document_ir)
     _print_separator()
     _print("发送给 LLM 的标题/目录候选集与选定证据")
     if block_texts:
@@ -516,6 +638,16 @@ async def _print_llm_selected_evidence(
                 _print(f"      [{mark}] [{label}] {_truncate(text)}")
         else:
             _print("    （发送候选为空：页面窗口内没有标题或目录块）")
+        for block_id in selected_ids:
+            if block_id == DOCUMENT_TITLE_EVIDENCE_ID:
+                # 标题判定阶段只发送文件名标题文本，没有正文。
+                continue
+            _print_selected_evidence_body(
+                block_id=block_id,
+                file_name=file_name,
+                block_texts=block_texts,
+                document_ir=document_ir,
+            )
         output = step.output_json or {}
         reason = output.get("reason")
         if reason:
@@ -526,25 +658,35 @@ async def _print_llm_selected_evidence(
             _print(f"    提取产品: 名称={name}  型号={model}")
 
 
-async def _load_block_texts(
+async def _load_document_ir_json(
     storage: ObjectStorage,
     document_ir_object_key: str | None,
-) -> dict[str, tuple[str, str, int | None, int]]:
-    """从 MinIO 加载 DocumentIR 并建立 block_id 到（类型, 文本, 物理页码）的映射。"""
+) -> dict | None:
+    """从 MinIO 下载 DocumentIR 原始 JSON；对象缺失或格式异常时返回 None。"""
     if not document_ir_object_key:
-        return {}
+        return None
     buffer = io.BytesIO()
     try:
         await storage.download_to(document_ir_object_key, buffer)
     except ObjectStorageUnavailableError:
-        return {}
+        return None
     buffer.seek(0)
     try:
-        document_ir = json.load(buffer)
+        return json.load(buffer)
     except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _block_texts_from_ir(
+    raw_document_ir: dict | None,
+) -> dict[str, tuple[str, str, int | None, int]]:
+    """建立 block_id 到（类型, 文本, 物理页码, 文档顺序）的映射。"""
+    if not raw_document_ir:
         return {}
     block_texts: dict[str, tuple[str, str, int | None, int]] = {}
-    for fallback_document_order, page in enumerate(document_ir.get("pages", []), start=1):
+    for fallback_document_order, page in enumerate(
+        raw_document_ir.get("pages", []), start=1
+    ):
         raw_physical_page = page.get("physical_page_number")
         physical_page = (
             int(raw_physical_page) if raw_physical_page is not None else None
@@ -564,6 +706,16 @@ async def _load_block_texts(
     return block_texts
 
 
+def _parse_document_ir(raw_document_ir: dict | None) -> DocumentIR | None:
+    """把原始 JSON 还原为 DocumentIR；无法校验（如旧版本字段）时返回 None。"""
+    if not raw_document_ir:
+        return None
+    try:
+        return DocumentIR.model_validate(raw_document_ir)
+    except ValidationError:
+        return None
+
+
 def _candidate_block_ids(
     block_texts: dict[str, tuple[str, str, int | None, int]],
     stage: ProductScopeAnalysisStage,
@@ -571,7 +723,7 @@ def _candidate_block_ids(
     """按 ScopeEvidenceBuilder 的增量窗口规则重建发送给 LLM 的候选集。
 
     PDF 候选 = 本阶段页区间内的全部 TITLE/INDEX 块；
-    DOCX 候选 = 首阶段的全部 INDEX 块加标题 1–10，后续阶段仅提交新增标题。
+    DOCX 候选 = INDEX/TITLE 按文档顺序合并后的本阶段十个结构候选。
     """
     page_window = PAGE_WINDOW_BY_STAGE.get(stage)
     if page_window is not None:
@@ -584,20 +736,66 @@ def _candidate_block_ids(
             and first_page_number <= physical_page <= last_page_number
         ]
 
-    title_window = STRUCTURE_TITLE_WINDOW_BY_STAGE.get(stage)
-    if title_window is None:
+    structure_window = STRUCTURE_WINDOW_BY_STAGE.get(stage)
+    if structure_window is None:
         return []
-    first_title_number, last_title_number, include_indexes = title_window
+    first_structure_number, last_structure_number = structure_window
     candidate_ids: list[str] = []
-    title_count = 0
+    structure_position = 0
     for block_id, (block_type, _text, _physical_page, _document_order) in block_texts.items():
-        if block_type == "INDEX" and include_indexes:
+        if block_type not in {"INDEX", "TITLE"}:
+            continue
+        structure_position += 1
+        if structure_position > last_structure_number:
+            break
+        if structure_position >= first_structure_number:
             candidate_ids.append(block_id)
-        elif block_type == "TITLE":
-            title_count += 1
-            if first_title_number <= title_count <= last_title_number:
-                candidate_ids.append(block_id)
     return candidate_ids
+
+
+def _print_selected_evidence_body(
+    *,
+    block_id: str,
+    file_name: str,
+    block_texts: dict[str, tuple[str, str, int | None, int]],
+    document_ir: DocumentIR | None,
+) -> None:
+    """按流水线同规则重建并打印 LLM 选中标题/目录后发送给 LLM 的正文。
+
+    与 RunProductScopeAnalysisHandler 一致：TITLE 取到下一个同级或更高级
+    标题之前的正文；INDEX 取其印刷页码（或 DOCX 书签/静态目录）对应的正文。
+    证据不足（构建失败）时正文不会发送给 LLM，与流水线跳过行为保持一致。
+    """
+    block_type, heading_text = _evidence_text(block_id, file_name, block_texts)
+    if document_ir is None:
+        _print(
+            f"    - [已选] [{block_type}] {_truncate(heading_text)}"
+            " → 正文：无法重建（DocumentIR 不可用）"
+        )
+        return
+    try:
+        builder = ScopeEvidenceBuilder(document_ir)
+        evidence = (
+            builder.build_title_evidence(block_id)
+            if block_type == DocumentBlockType.TITLE
+            else builder.build_index_evidence(block_id)
+        )
+    except ValueError:
+        _print(
+            f"    - [已选] [{block_type}] {_truncate(heading_text)}"
+            " → 正文未发送（证据不足）"
+        )
+        return
+    content = evidence.content
+    _print(
+        f"    - [已选] [{block_type}] {_truncate(heading_text)}"
+        f" → 发送给 LLM 的正文（{len(content)} 字符）："
+    )
+    if not content:
+        _print("        （无正文文本）")
+        return
+    for line in content.splitlines():
+        _print(f"        {line}")
 
 
 def _evidence_text(
