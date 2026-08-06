@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, status
 
 from app.api.dependencies import (
+    get_product_model_scope_analysis_query_handler,
     get_product_scope_analysis_query_handler,
     get_product_scope_analysis_retry_handler,
     get_product_scope_analysis_review_handler,
@@ -18,6 +19,9 @@ from app.application.classify_product_document_scope import (
     GetProductScopeAnalysisHandler,
     RetryProductScopeAnalysisHandler,
     ReviewProductScopeAnalysisHandler,
+)
+from app.application.classify_product_model_scope import (
+    GetProductModelScopeAnalysisHandler,
 )
 
 
@@ -35,9 +39,14 @@ async def get_product_scope_analysis(
         GetProductScopeAnalysisHandler,
         Depends(get_product_scope_analysis_query_handler),
     ],
+    model_scope_handler: Annotated[
+        GetProductModelScopeAnalysisHandler,
+        Depends(get_product_model_scope_analysis_query_handler),
+    ],
 ) -> ProductScopeAnalysisResponse:
     analysis = await handler.execute(document_id)
-    return ProductScopeAnalysisResponse.from_domain(analysis)
+    model_scope = await model_scope_handler.execute_for_parent(analysis.id)
+    return ProductScopeAnalysisResponse.from_domain(analysis, model_scope)
 
 
 @router.put(
@@ -56,6 +65,10 @@ async def review_product_scope_analysis(
         ReviewProductScopeAnalysisHandler,
         Depends(get_product_scope_analysis_review_handler),
     ],
+    model_scope_handler: Annotated[
+        GetProductModelScopeAnalysisHandler,
+        Depends(get_product_model_scope_analysis_query_handler),
+    ],
 ) -> ProductScopeAnalysisResponse:
     current = await query_handler.execute(document_id)
     analysis = await review_handler.execute(
@@ -63,7 +76,8 @@ async def review_product_scope_analysis(
         expected_version=request.analysis_version,
         output=request.to_output(),
     )
-    return ProductScopeAnalysisResponse.from_domain(analysis)
+    model_scope = await model_scope_handler.execute_for_parent(analysis.id)
+    return ProductScopeAnalysisResponse.from_domain(analysis, model_scope)
 
 
 @router.post(
@@ -78,6 +92,11 @@ async def retry_product_scope_analysis(
         RetryProductScopeAnalysisHandler,
         Depends(get_product_scope_analysis_retry_handler),
     ],
+    model_scope_handler: Annotated[
+        GetProductModelScopeAnalysisHandler,
+        Depends(get_product_model_scope_analysis_query_handler),
+    ],
 ) -> ProductScopeAnalysisResponse:
     analysis = await handler.execute(document_id)
-    return ProductScopeAnalysisResponse.from_domain(analysis)
+    model_scope = await model_scope_handler.execute_for_parent(analysis.id)
+    return ProductScopeAnalysisResponse.from_domain(analysis, model_scope)

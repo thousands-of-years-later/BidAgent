@@ -6,9 +6,14 @@ from scalar_fastapi import get_scalar_api_reference
 
 from app.api.product import router as product_router
 from app.api.product_scope import router as product_scope_router
+from app.api.product_model_scope import router as product_model_scope_router
 from app.application.classify_product_document_scope import (
     ProductDocumentNotFoundError,
     ProductScopeAnalysisNotFoundError,
+)
+from app.application.classify_product_model_scope import (
+    ProductModelScopeAnalysisNotFoundError,
+    ProductModelScopeResultNotReadyError,
 )
 from app.shared.exceptions import (
     FileTooLargeError,
@@ -17,6 +22,7 @@ from app.shared.exceptions import (
     ObjectStorageUnavailableError,
     PersistenceError,
     ProductScopeAnalysisConflictError,
+    ProductModelScopeAnalysisConflictError,
 )
 
 
@@ -35,6 +41,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(product_router, prefix="/api/v1")
     app.include_router(product_scope_router, prefix="/api/v1")
+    app.include_router(product_model_scope_router, prefix="/api/v1")
     _register_exception_handlers(app)
 
     @app.get(SCALAR_ROUTE_PATH, include_in_schema=False)
@@ -74,7 +81,11 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     async def not_found_handler(
         request: Request,
-        error: ProductDocumentNotFoundError | ProductScopeAnalysisNotFoundError,
+        error: (
+            ProductDocumentNotFoundError
+            | ProductScopeAnalysisNotFoundError
+            | ProductModelScopeAnalysisNotFoundError
+        ),
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -83,7 +94,12 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     async def analysis_conflict_handler(
         request: Request,
-        error: ProductScopeAnalysisConflictError | InvalidProductScopeReviewError,
+        error: (
+            ProductScopeAnalysisConflictError
+            | ProductModelScopeAnalysisConflictError
+            | InvalidProductScopeReviewError
+            | ProductModelScopeResultNotReadyError
+        ),
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
@@ -96,7 +112,16 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(PersistenceError, persistence_error_handler)
     app.add_exception_handler(ProductDocumentNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisNotFoundError, not_found_handler)
+    app.add_exception_handler(ProductModelScopeAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisConflictError, analysis_conflict_handler)
+    app.add_exception_handler(
+        ProductModelScopeAnalysisConflictError,
+        analysis_conflict_handler,
+    )
+    app.add_exception_handler(
+        ProductModelScopeResultNotReadyError,
+        analysis_conflict_handler,
+    )
     app.add_exception_handler(InvalidProductScopeReviewError, analysis_conflict_handler)
 
 

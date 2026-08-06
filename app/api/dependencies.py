@@ -9,6 +9,11 @@ from app.application.classify_product_document_scope import (
     ReviewProductScopeAnalysisHandler,
     StartProductScopeAnalysisHandler,
 )
+from app.application.classify_product_model_scope import (
+    DownloadProductModelScopeResultHandler,
+    GetProductModelScopeAnalysisHandler,
+    RetryProductModelScopeAnalysisHandler,
+)
 from app.application.ingest_document import UploadProductDocumentHandler
 from app.infrastructure.db.repositories.ori_document_repository import (
     SqlAlchemyOriDocumentRepository,
@@ -16,8 +21,14 @@ from app.infrastructure.db.repositories.ori_document_repository import (
 from app.infrastructure.db.repositories.product_scope_analysis_repository import (
     SqlAlchemyProductScopeAnalysisRepository,
 )
+from app.infrastructure.db.repositories.product_model_scope_analysis_repository import (
+    SqlAlchemyProductModelScopeAnalysisRepository,
+)
 from app.infrastructure.db.session import get_database_session
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
+from app.infrastructure.storage.product_model_scope_artifact_store import (
+    MinioProductModelScopeArtifactStore,
+)
 from app.shared.config import Settings, get_settings
 
 
@@ -64,4 +75,38 @@ def get_product_scope_analysis_retry_handler(
 ) -> RetryProductScopeAnalysisHandler:
     return RetryProductScopeAnalysisHandler(
         SqlAlchemyProductScopeAnalysisRepository(session)
+    )
+
+
+def get_product_model_scope_analysis_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetProductModelScopeAnalysisHandler:
+    return GetProductModelScopeAnalysisHandler(
+        SqlAlchemyProductModelScopeAnalysisRepository(session)
+    )
+
+
+def get_product_model_scope_analysis_retry_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> RetryProductModelScopeAnalysisHandler:
+    return RetryProductModelScopeAnalysisHandler(
+        SqlAlchemyProductScopeAnalysisRepository(session),
+        SqlAlchemyProductModelScopeAnalysisRepository(session),
+    )
+
+
+def get_product_model_scope_result_download_handler(
+    session: AsyncSession = Depends(get_database_session),
+    settings: Settings = Depends(get_settings),
+) -> DownloadProductModelScopeResultHandler:
+    storage = build_minio_object_storage(settings)
+    artifact_store = MinioProductModelScopeArtifactStore(
+        storage=storage,
+        spooled_memory_bytes=settings.model_scope_spooled_memory_bytes,
+        max_artifact_bytes=settings.model_scope_max_artifact_bytes,
+    )
+    return DownloadProductModelScopeResultHandler(
+        SqlAlchemyProductScopeAnalysisRepository(session),
+        SqlAlchemyProductModelScopeAnalysisRepository(session),
+        artifact_store,
     )

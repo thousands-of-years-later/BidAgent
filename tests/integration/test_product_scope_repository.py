@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.agents.product_scope_output_schemas import ProductExtractionOutput
@@ -19,6 +19,9 @@ from app.infrastructure.db.models.product_document_scope import (
     ProductScopeAnalysisModel,
     ProductScopeAnalysisStepModel,
     ProductScopeHumanReviewModel,
+)
+from app.infrastructure.db.models.product_model_scope import (
+    ProductModelScopeAnalysisModel,
 )
 from app.infrastructure.db.repositories.product_scope_analysis_repository import (
     SqlAlchemyProductScopeAnalysisRepository,
@@ -106,10 +109,26 @@ async def _exercise_repository() -> None:
                     waiting.version,
                     output,
                 )
+        async with session_factory() as session:
+            model_scope = await session.scalar(
+                select(ProductModelScopeAnalysisModel).where(
+                    ProductModelScopeAnalysisModel.product_scope_analysis_id
+                    == analysis_id
+                )
+            )
+            assert model_scope is not None
+            assert model_scope.status == "QUEUED"
+            assert model_scope.models == ["ECG-A", "ECG-B"]
     finally:
         async with session_factory() as session:
             async with session.begin():
                 if analysis_id is not None:
+                    await session.execute(
+                        delete(ProductModelScopeAnalysisModel).where(
+                            ProductModelScopeAnalysisModel.product_scope_analysis_id
+                            == analysis_id
+                        )
+                    )
                     await session.execute(
                         delete(ProductScopeHumanReviewModel).where(
                             ProductScopeHumanReviewModel.analysis_id == analysis_id

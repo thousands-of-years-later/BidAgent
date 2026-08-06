@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.agents.product_scope_output_schemas import ProductExtractionOutput
 from app.api.dependencies import (
+    get_product_model_scope_analysis_query_handler,
     get_product_scope_analysis_query_handler,
     get_product_scope_analysis_retry_handler,
     get_product_scope_analysis_review_handler,
@@ -46,6 +47,12 @@ class FakeQueryHandler:
     async def execute(self, document_id: UUID) -> ProductScopeAnalysis:
         assert document_id == DOCUMENT_ID
         return _analysis()
+
+
+class FakeModelScopeQueryHandler:
+    async def execute_for_parent(self, analysis_id: UUID) -> None:
+        assert analysis_id == ANALYSIS_ID
+        return None
 
 
 class FakeReviewHandler:
@@ -92,6 +99,9 @@ def _client(review_handler: FakeReviewHandler | None = None) -> TestClient:
     )
     app.dependency_overrides[get_product_scope_analysis_retry_handler] = (
         lambda: FakeRetryHandler()
+    )
+    app.dependency_overrides[get_product_model_scope_analysis_query_handler] = (
+        lambda: FakeModelScopeQueryHandler()
     )
     return TestClient(app)
 

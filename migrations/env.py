@@ -15,6 +15,9 @@ from app.infrastructure.db.models.product_document_scope import (
     ProductScopeAnalysisStepModel,
     ProductScopeHumanReviewModel,
 )
+from app.infrastructure.db.models.product_model_scope import (
+    ProductModelScopeAnalysisModel,
+)
 from app.shared.config import get_settings
 
 

@@ -27,6 +27,11 @@ from app.shared.constants import (
     DEFAULT_MINERU_POLL_INTERVAL_SECONDS,
     DEFAULT_MINERU_READ_TIMEOUT_SECONDS,
     DEFAULT_MINERU_TASK_TIMEOUT_SECONDS,
+    DEFAULT_MODEL_SCOPE_MAX_ARTIFACT_BYTES,
+    DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
+    DEFAULT_MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_MODEL_SCOPE_WORKER_LEASE_SECONDS,
+    DEFAULT_MODEL_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
     DEFAULT_SCOPE_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_SCOPE_WORKER_LEASE_SECONDS,
     DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
@@ -166,6 +171,31 @@ class Settings(BaseSettings):
     scope_worker_heartbeat_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_HEARTBEAT_SECONDS,
         validation_alias="SCOPE_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
+    model_scope_spooled_memory_bytes: int = Field(
+        default=DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
+        validation_alias="MODEL_SCOPE_SPOOLED_MEMORY_BYTES",
+        gt=0,
+    )
+    model_scope_max_artifact_bytes: int = Field(
+        default=DEFAULT_MODEL_SCOPE_MAX_ARTIFACT_BYTES,
+        validation_alias="MODEL_SCOPE_MAX_ARTIFACT_BYTES",
+        gt=0,
+    )
+    model_scope_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_MODEL_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="MODEL_SCOPE_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    model_scope_worker_lease_seconds: float = Field(
+        default=DEFAULT_MODEL_SCOPE_WORKER_LEASE_SECONDS,
+        validation_alias="MODEL_SCOPE_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    model_scope_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS",
         gt=0,
     )
 

@@ -18,16 +18,25 @@ from app.domain.product_document_scope import (
     ProductScopeAnalysisStatus,
     ProductScopeDecision,
 )
+from app.domain.product_model_scope import (
+    ProductModelScopeAnalysisStatus,
+    normalized_model_key,
+)
 from app.infrastructure.db.models.product_document_scope import (
     ProductScopeAnalysisModel,
     ProductScopeAnalysisStepModel,
     ProductScopeHumanReviewModel,
+)
+from app.infrastructure.db.models.product_model_scope import (
+    ProductModelScopeAnalysisModel,
 )
 from app.shared.exceptions import PersistenceError, ProductScopeAnalysisConflictError
 
 
 INITIAL_ANALYSIS_VERSION = 1
 INITIAL_ATTEMPT_COUNT = 0
+INITIAL_MODEL_SCOPE_VERSION = 1
+INITIAL_MODEL_SCOPE_ATTEMPT_COUNT = 0
 RECLAIMABLE_ANALYSIS_STATUSES = tuple(
     status.value
     for status in (
@@ -154,16 +163,39 @@ class SqlAlchemyProductScopeAnalysisRepository:
         stage: ProductScopeAnalysisStage,
         output: ProductExtractionOutput,
     ) -> ProductScopeAnalysis:
-        return await self._mutate(
-            analysis_id,
-            status=ProductScopeAnalysisStatus.COMPLETED.value,
-            machine_decision=output.decision.value,
-            final_decision=output.decision.value,
-            products=self._products_json(output),
-            source_stage=stage.value,
-            lease_owner=None,
-            lease_until=None,
+        timestamp = self._now()
+        products = self._products_json(output)
+        statement = (
+            update(ProductScopeAnalysisModel)
+            .where(ProductScopeAnalysisModel.id == analysis_id)
+            .values(
+                status=ProductScopeAnalysisStatus.COMPLETED.value,
+                machine_decision=output.decision.value,
+                final_decision=output.decision.value,
+                products=products,
+                source_stage=stage.value,
+                lease_owner=None,
+                lease_until=None,
+                updated_at=timestamp,
+                version=ProductScopeAnalysisModel.version + 1,
+            )
+            .returning(ProductScopeAnalysisModel)
         )
+        try:
+            async with self._session.begin():
+                model = await self._session.scalar(statement)
+                if model is None:
+                    raise PersistenceError("Product scope analysis does not exist")
+                await self._enqueue_model_scope_if_multiple(
+                    analysis_id=analysis_id,
+                    output=output,
+                    timestamp=timestamp,
+                )
+        except PersistenceError:
+            raise
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product scope completion failed") from error
+        return self._to_domain(model)
 
     async def require_human_review(
         self, analysis_id: UUID
@@ -215,6 +247,11 @@ class SqlAlchemyProductScopeAnalysisRepository:
                 model.source_stage = ProductScopeAnalysisStage.HUMAN_REVIEW.value
                 model.version += 1
                 model.updated_at = self._now()
+                await self._enqueue_model_scope_if_multiple(
+                    analysis_id=analysis_id,
+                    output=output,
+                    timestamp=model.updated_at,
+                )
                 await self._session.flush()
         except ProductScopeAnalysisConflictError:
             raise
@@ -342,6 +379,43 @@ class SqlAlchemyProductScopeAnalysisRepository:
         output: ProductExtractionOutput,
     ) -> list[dict[str, str | None]]:
         return [product.model_dump(mode="json") for product in output.products]
+
+    async def _enqueue_model_scope_if_multiple(
+        self,
+        *,
+        analysis_id: UUID,
+        output: ProductExtractionOutput,
+        timestamp: datetime,
+    ) -> None:
+        """在父结论事务内幂等创建后续任务，避免提交后遗漏任务。"""
+        if output.decision is not ProductScopeDecision.MULTIPLE:
+            return
+        models: list[str] = []
+        normalized: set[str] = set()
+        for product in output.products:
+            if product.model is None:
+                raise ValueError("MULTIPLE output requires concrete model names")
+            key = normalized_model_key(product.model)
+            if key not in normalized:
+                models.append(product.model)
+                normalized.add(key)
+        if len(models) < 2:
+            raise ValueError("MULTIPLE output requires at least two distinct models")
+        statement = (
+            insert(ProductModelScopeAnalysisModel)
+            .values(
+                id=self._new_id(),
+                product_scope_analysis_id=analysis_id,
+                status=ProductModelScopeAnalysisStatus.QUEUED.value,
+                models=models,
+                version=INITIAL_MODEL_SCOPE_VERSION,
+                attempt_count=INITIAL_MODEL_SCOPE_ATTEMPT_COUNT,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            .on_conflict_do_nothing(index_elements=["product_scope_analysis_id"])
+        )
+        await self._session.execute(statement)
 
     @staticmethod
     def _to_domain(model: ProductScopeAnalysisModel) -> ProductScopeAnalysis:

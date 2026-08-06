@@ -13,6 +13,10 @@ from app.domain.product_document_scope import (
     ProductScopeAnalysisStatus,
     ProductScopeDecision,
 )
+from app.domain.product_model_scope import (
+    ProductModelScopeAnalysis,
+    ProductModelScopeAnalysisStatus,
+)
 
 
 class ProductIdentityResponse(BaseModel):
@@ -36,13 +40,19 @@ class ProductScopeAnalysisResponse(BaseModel):
     source_stage: ProductScopeAnalysisStage | None
     page_count: int | None
     error_code: str | None
+    model_scope_status: ProductModelScopeAnalysisStatus | None = None
+    model_scope_error_code: str | None = None
+    model_scope_analysis_version: int | None = None
+    model_scope_result_available: bool = False
     version: int
     created_at: datetime
     updated_at: datetime
 
     @classmethod
     def from_domain(
-        cls, analysis: ProductScopeAnalysis
+        cls,
+        analysis: ProductScopeAnalysis,
+        model_scope_analysis: ProductModelScopeAnalysis | None = None,
     ) -> "ProductScopeAnalysisResponse":
         return cls(
             analysis_id=analysis.id,
@@ -57,7 +67,64 @@ class ProductScopeAnalysisResponse(BaseModel):
             source_stage=analysis.source_stage,
             page_count=analysis.page_count,
             error_code=analysis.error_code,
+            model_scope_status=(
+                model_scope_analysis.status
+                if model_scope_analysis is not None
+                else None
+            ),
+            model_scope_error_code=(
+                model_scope_analysis.error_code
+                if model_scope_analysis is not None
+                else None
+            ),
+            model_scope_analysis_version=(
+                model_scope_analysis.version
+                if model_scope_analysis is not None
+                else None
+            ),
+            model_scope_result_available=(
+                model_scope_analysis is not None
+                and model_scope_analysis.status
+                is ProductModelScopeAnalysisStatus.COMPLETED
+                and model_scope_analysis.result_object_key is not None
+            ),
             version=analysis.version,
+            created_at=analysis.created_at,
+            updated_at=analysis.updated_at,
+        )
+
+
+class ProductModelScopeAnalysisResponse(BaseModel):
+    """逐块型号范围后续任务的公开状态契约。"""
+
+    analysis_id: UUID
+    product_scope_analysis_id: UUID
+    status: ProductModelScopeAnalysisStatus
+    models: list[str]
+    error_code: str | None
+    result_available: bool
+    version: int
+    attempt_count: int
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_domain(
+        cls,
+        analysis: ProductModelScopeAnalysis,
+    ) -> "ProductModelScopeAnalysisResponse":
+        return cls(
+            analysis_id=analysis.id,
+            product_scope_analysis_id=analysis.product_scope_analysis_id,
+            status=analysis.status,
+            models=list(analysis.models),
+            error_code=analysis.error_code,
+            result_available=(
+                analysis.status is ProductModelScopeAnalysisStatus.COMPLETED
+                and analysis.result_object_key is not None
+            ),
+            version=analysis.version,
+            attempt_count=analysis.attempt_count,
             created_at=analysis.created_at,
             updated_at=analysis.updated_at,
         )

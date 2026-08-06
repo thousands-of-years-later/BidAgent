@@ -29,5 +29,9 @@ class ProductScopeAnalysisConflictError(Exception):
     """分析状态或乐观锁版本已被其他请求修改。"""
 
 
+class ProductModelScopeAnalysisConflictError(Exception):
+    """逐块型号范围任务状态不允许当前操作。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
