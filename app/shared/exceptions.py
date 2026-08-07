@@ -33,5 +33,9 @@ class ProductModelScopeAnalysisConflictError(Exception):
     """逐块型号范围任务状态不允许当前操作。"""
 
 
+class InvalidCategoryProfileError(Exception):
+    """类别层级、父子关系或完整性不符合业务契约。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
