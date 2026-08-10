@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.document_ir import (
     DocumentBlockSource,
@@ -68,6 +68,7 @@ class ScopedDocumentBlock(BaseModel):
     target_bookmark: str | None = None
     applicable_models: tuple[str, ...] = Field(min_length=1)
     source_blocks: tuple[ScopedBlockSourceReference, ...] = Field(min_length=1)
+    source_block_ids: tuple[str, ...] | None = None
 
     @model_validator(mode="after")
     def validate_models_and_sources(self) -> "ScopedDocumentBlock":
@@ -79,13 +80,13 @@ class ScopedDocumentBlock(BaseModel):
         source_ids = tuple(reference.block_id for reference in self.source_blocks)
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("source block references must be distinct")
+        if self.source_block_ids is not None and self.source_block_ids != source_ids:
+            raise ValueError("source block ids must match source references")
+        # 未显式提供时（例如代码内构造），从来源引用派生；JSON 往返时
+        # 显式保存的 ID 作为持久化证据链被校验而非丢弃。
+        if self.source_block_ids is None:
+            object.__setattr__(self, "source_block_ids", source_ids)
         return self
-
-    @computed_field
-    @property
-    def source_block_ids(self) -> tuple[str, ...]:
-        """在 JSON 中显式保存原始证据块 ID，便于下游直接建立证据链。"""
-        return tuple(reference.block_id for reference in self.source_blocks)
 
 
 class ScopedDocumentPage(BaseModel):

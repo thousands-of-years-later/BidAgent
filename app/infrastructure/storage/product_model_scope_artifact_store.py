@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from typing import BinaryIO
@@ -8,9 +9,13 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from app.application.ports.object_storage import ObjectStorage
+from app.application.ports.product_model_scope_artifact_store import (
+    LoadedScopedDocument,
+)
 from app.domain.document_ir import DocumentIR
 from app.domain.product_model_scope import ScopedDocumentIR
 from app.shared.constants import (
+    DEFAULT_DOWNLOAD_CHUNK_SIZE_BYTES,
     DEFAULT_MODEL_SCOPE_MAX_ARTIFACT_BYTES,
     DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
     MODEL_SCOPE_ARTIFACT_PREFIX,
@@ -72,6 +77,29 @@ class MinioProductModelScopeArtifactStore:
         finally:
             stream.close()
 
+    async def load_scoped_document(
+        self,
+        object_key: str,
+    ) -> LoadedScopedDocument:
+        """受限下载型号范围 JSON，并返回实际 MinIO 对象字节摘要。"""
+        stream = await self.open_result(object_key)
+        try:
+            source_hash = self._calculate_stream_hash(stream)
+            stream.seek(0)
+            try:
+                payload = json.load(stream)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise ValueError(
+                    "ScopedDocumentIR artifact must contain valid JSON"
+                ) from error
+            try:
+                document = ScopedDocumentIR.model_validate(payload)
+            except ValidationError as error:
+                raise ValueError("ScopedDocumentIR artifact contract is invalid") from error
+            return LoadedScopedDocument(document=document, source_hash=source_hash)
+        finally:
+            stream.close()
+
     async def save_scoped_document(
         self,
         *,
@@ -107,3 +135,11 @@ class MinioProductModelScopeArtifactStore:
         except Exception:
             stream.close()
             raise
+
+    @staticmethod
+    def _calculate_stream_hash(stream: BinaryIO) -> str:
+        digest = hashlib.sha256()
+        stream.seek(0)
+        while content := stream.read(DEFAULT_DOWNLOAD_CHUNK_SIZE_BYTES):
+            digest.update(content)
+        return digest.hexdigest()

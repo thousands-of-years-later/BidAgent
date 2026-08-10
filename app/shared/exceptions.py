@@ -37,5 +37,13 @@ class InvalidCategoryProfileError(Exception):
     """类别层级、父子关系或完整性不符合业务契约。"""
 
 
+class InvalidProductError(Exception):
+    """产品、语义文本或结构化参数不符合持久化业务契约。"""
+
+
+class ProductPersistenceConflictError(Exception):
+    """相同文档产品或 Elasticsearch 写回与当前数据库快照冲突。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""

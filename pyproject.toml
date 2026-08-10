@@ -11,6 +11,7 @@ runtime = [
     "python-multipart==0.0.32",
     "scalar-fastapi==1.8.2",
     "sqlalchemy[asyncio]==2.0.51",
+    "tokenizers==0.23.1",
     "uvicorn[standard]==0.51.0",
 ]
 

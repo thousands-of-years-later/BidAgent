@@ -24,6 +24,11 @@ from app.infrastructure.db.models.product_document_scope import (
 from app.infrastructure.db.models.product_model_scope import (
     ProductModelScopeAnalysisModel,
 )
+from app.infrastructure.db.models.product import (
+    ProductModel,
+    ProductSemanticTextModel,
+    ProductSpecificationModel,
+)
 from app.shared.config import get_settings
 
 

@@ -228,9 +228,6 @@ class FakeArtifactStore:
 
 
 class NeverCalledAnalyzer:
-    async def judge_heading_scope(self, **kwargs: object) -> object:
-        raise AssertionError("generic document has no title")
-
     async def classify_body_scope(self, **kwargs: object) -> object:
         raise AssertionError("generic document has no concrete model mention")
 

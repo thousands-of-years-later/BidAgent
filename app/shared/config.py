@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +36,7 @@ from app.shared.constants import (
     DEFAULT_SCOPE_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_SCOPE_WORKER_LEASE_SECONDS,
     DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH,
 )
 
 
@@ -197,6 +199,10 @@ class Settings(BaseSettings):
         default=DEFAULT_MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS,
         validation_alias="MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS",
         gt=0,
+    )
+    product_chunk_tokenizer_path: Path = Field(
+        default=Path(DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH),
+        validation_alias="PRODUCT_CHUNK_TOKENIZER_PATH",
     )
 
 

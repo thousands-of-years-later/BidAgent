@@ -14,13 +14,10 @@ from app.agents.product_model_scope_output_schemas import (
     BodyScopeFragmentCategory,
     BodyScopeInputBlock,
     BodyScopeOutput,
-    HeadingScopeOutput,
 )
 from app.agents.product_model_scope_prompts import (
     BODY_SCOPE_SYSTEM_PROMPT,
-    HEADING_SCOPE_SYSTEM_PROMPT,
     build_body_scope_user_prompt,
-    build_heading_scope_user_prompt,
 )
 from app.domain.product_model_scope import normalized_model_key
 from app.shared.constants import (
@@ -43,6 +40,27 @@ RETRYABLE_MODEL_SCOPE_LLM_STATUS_CODES = frozenset(
 )
 MODEL_SCOPE_RETRY_BACKOFF_EXPONENTIAL_BASE = 2
 ModelT = TypeVar("ModelT", bound=BaseModel)
+# 控制台诊断输出分隔线，便于从大量日志中定位 LLM 原始返回内容。
+DIAGNOSTIC_SEPARATOR = "=" * 60
+
+
+def _print_llm_response_content(content: object, reason: str) -> None:
+    """把无法解析的 LLM 原始返回内容输出到控制台，便于人工定位格式问题。
+
+    内容可能较长，按行逐条打印并在首尾加分隔线，避免与 e2e 控制台输出混淆。
+    """
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+    print(f"LLM 原始返回内容无法解析（{reason}），内容如下：", flush=True)
+    print(str(content), flush=True)
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+
+
+def _print_llm_response_body(response: httpx.Response, reason: str) -> None:
+    """把不符合契约的响应体输出到控制台，便于人工定位响应结构问题。"""
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+    print(f"LLM 响应体不符合契约（{reason}），HTTP {response.status_code}，内容如下：", flush=True)
+    print(response.text, flush=True)
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
 
 
 class DeepSeekProductModelScopeAnalyzer:
@@ -71,42 +89,11 @@ class DeepSeekProductModelScopeAnalyzer:
         self._max_output_tokens = max_output_tokens
         self._max_input_characters = max_input_characters
 
-    async def judge_heading_scope(
-        self,
-        *,
-        block_id: str,
-        title: str,
-        inherited_models: tuple[str, ...],
-        all_models: tuple[str, ...],
-    ) -> HeadingScopeOutput:
-        user_prompt = build_heading_scope_user_prompt(
-            block_id=block_id,
-            title=title,
-            inherited_models=inherited_models,
-            all_models=all_models,
-        )
-
-        def validate(output: HeadingScopeOutput) -> None:
-            if output.evidence_block_id != block_id:
-                raise ValueError("LLM returned an invalid heading evidence block")
-            allowed = {normalized_model_key(model) for model in all_models}
-            returned = {normalized_model_key(model) for model in output.models}
-            if not returned.issubset(allowed):
-                raise ValueError("LLM heading model is outside the whitelist")
-
-        return await self._request_json(
-            system_prompt=HEADING_SCOPE_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            output_type=HeadingScopeOutput,
-            validator=validate,
-        )
-
     async def classify_body_scope(
         self,
         *,
         heading: str | None,
         inherited_models: tuple[str, ...],
-        mentioned_models: tuple[str, ...],
         all_models: tuple[str, ...],
         blocks: tuple[BodyScopeInputBlock, ...],
         allow_need_more: bool,
@@ -116,13 +103,11 @@ class DeepSeekProductModelScopeAnalyzer:
         user_prompt = build_body_scope_user_prompt(
             heading=heading,
             inherited_models=inherited_models,
-            mentioned_models=mentioned_models,
             all_models=all_models,
             blocks=blocks,
             allow_need_more=allow_need_more,
         )
         expected_ids = tuple(block.block_id for block in blocks)
-        mentioned = {normalized_model_key(model) for model in mentioned_models}
         allowed = {normalized_model_key(model) for model in all_models}
 
         def validate(output: BodyScopeOutput) -> None:
@@ -136,8 +121,10 @@ class DeepSeekProductModelScopeAnalyzer:
                 returned = {
                     normalized_model_key(model) for model in fragment.models
                 }
-                if not returned.issubset(allowed) or not returned.issubset(mentioned):
-                    raise ValueError("LLM body model is outside mentioned whitelist")
+                # 型号由 LLM 自行从正文提取，只要求存在于白名单；不在白名单
+                # 则触发有限重试（不符合则重试）。
+                if not returned.issubset(allowed):
+                    raise ValueError("LLM body model is outside the whitelist")
 
         return await self._request_json(
             system_prompt=BODY_SCOPE_SYSTEM_PROMPT,
@@ -206,19 +193,31 @@ class DeepSeekProductModelScopeAnalyzer:
         try:
             body = response.json()
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            _print_llm_response_body(response, "LLM response body is not valid JSON")
             raise ValueError("LLM response body is not valid JSON") from error
         try:
             choice = body["choices"][0]
             if choice.get("finish_reason") == "length":
+                content = choice["message"]["content"]
+                _print_llm_response_content(
+                    content,
+                    "LLM JSON output was truncated",
+                )
                 raise ValueError("LLM JSON output was truncated")
             content = choice["message"]["content"]
         except (AttributeError, KeyError, IndexError, TypeError) as error:
+            _print_llm_response_body(response, "LLM response contract is invalid")
             raise ValueError("LLM response contract is invalid") from error
         if not isinstance(content, str) or not content.strip():
+            _print_llm_response_content(content, "LLM returned empty JSON content")
             raise ValueError("LLM returned empty JSON content")
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError as error:
+            _print_llm_response_content(
+                content,
+                "LLM returned invalid JSON content",
+            )
             raise ValueError("LLM returned invalid JSON content") from error
         return output_type.model_validate(parsed)
 

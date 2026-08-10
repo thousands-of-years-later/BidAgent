@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import BinaryIO
 from uuid import uuid4
@@ -77,6 +78,22 @@ async def test_artifact_store_loads_ir_and_saves_attempt_scoped_result() -> None
 
 
 @pytest.mark.asyncio
+async def test_artifact_store_loads_scoped_ir_with_actual_byte_hash() -> None:
+    raw = json.dumps(
+        _scoped_document_ir().model_dump(mode="json"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    artifact_store = MinioProductModelScopeArtifactStore(
+        storage=FakeObjectStorage(raw)
+    )
+
+    loaded = await artifact_store.load_scoped_document("scoped.json")
+
+    assert loaded.document == _scoped_document_ir()
+    assert loaded.source_hash == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.asyncio
 async def test_artifact_store_rejects_invalid_or_oversized_downloads() -> None:
     invalid_store = MinioProductModelScopeArtifactStore(
         storage=FakeObjectStorage(b"not-json"),
@@ -91,3 +108,9 @@ async def test_artifact_store_rejects_invalid_or_oversized_downloads() -> None:
     )
     with pytest.raises(ValueError, match="size limit"):
         await oversized_store.open_result("large.json")
+
+    invalid_scoped = MinioProductModelScopeArtifactStore(
+        storage=FakeObjectStorage(b'{"schema_version":"wrong"}'),
+    )
+    with pytest.raises(ValueError, match="ScopedDocumentIR"):
+        await invalid_scoped.load_scoped_document("invalid-scoped.json")

@@ -9,8 +9,6 @@ from app.agents.product_model_scope_output_schemas import (
     BodyScopeFragmentCategory,
     BodyScopeInputBlock,
     BodyScopeOutput,
-    HeadingScopeDecision,
-    HeadingScopeOutput,
 )
 from app.application.ports.product_model_scope_analyzer import (
     ProductModelScopeAnalyzer,
@@ -29,7 +27,6 @@ from app.domain.product_model_scope import (
 BODY_LOOKAHEAD_BLOCK_COUNT = 3
 DEFAULT_HEADING_LEVEL = 1
 DERIVED_SCOPE_ID_TEMPLATE = "{block_id}-scope-{position:02d}"
-MATCH_WHITESPACE_PATTERN = re.compile(r"\s+")
 
 
 class ConcreteModelMatcher:
@@ -42,22 +39,31 @@ class ConcreteModelMatcher:
         self._keys = tuple(normalized_model_key(model) for model in self._models)
         if any(not key for key in self._keys) or len(set(self._keys)) != len(self._keys):
             raise ValueError("model whitelist must contain distinct concrete models")
+        self._patterns = tuple(self._build_pattern(key) for key in self._keys)
 
     @property
     def models(self) -> tuple[str, ...]:
         return self._models
 
     def find(self, text: str) -> tuple[str, ...]:
-        """按白名单顺序返回出现的型号，并阻止字母数字前缀误匹配。"""
-        normalized_text = MATCH_WHITESPACE_PATTERN.sub(
-            "",
-            unicodedata.normalize("NFKC", text),
-        ).casefold()
+        """按白名单顺序返回出现的型号，并阻止字母数字前缀误匹配。
+
+        在保留空白的文本上匹配，空白本身就是合法边界；型号键内部空白
+        允许省略（如文本 ECG200 可命中白名单 ECG 200）。前后不允许与
+        字母数字粘连，防止 iM501 误匹配 iM50。
+        """
+        normalized_text = unicodedata.normalize("NFKC", text).casefold()
         matches: list[str] = []
-        for model, key in zip(self._models, self._keys, strict=True):
-            if self._contains_with_boundary(normalized_text, key):
+        for model, pattern in zip(self._models, self._patterns, strict=True):
+            if pattern.search(normalized_text):
                 matches.append(model)
         return tuple(matches)
+
+    @staticmethod
+    def _build_pattern(key: str) -> re.Pattern[str]:
+        """型号键转正则：内部空白段可省略，前后用零宽断言阻止字母数字粘连。"""
+        inner = r"\s*".join(re.escape(part) for part in key.split())
+        return re.compile(rf"(?<![a-z0-9]){inner}(?![a-z0-9])")
 
     def canonicalize(self, models: tuple[str, ...]) -> tuple[str, ...]:
         """把 LLM 展示差异映射回白名单文本，并拒绝白名单外型号。"""
@@ -68,24 +74,6 @@ class ConcreteModelMatcher:
         return tuple(
             model for model, key in zip(self._models, self._keys, strict=True) if key in requested
         )
-
-    @staticmethod
-    def _contains_with_boundary(text: str, model: str) -> bool:
-        start = 0
-        while True:
-            position = text.find(model, start)
-            if position < 0:
-                return False
-            end = position + len(model)
-            before = text[position - 1] if position > 0 else ""
-            after = text[end] if end < len(text) else ""
-            before_conflicts = (
-                bool(before) and before.isascii() and before.isalnum()
-            )
-            after_conflicts = bool(after) and after.isascii() and after.isalnum()
-            if not before_conflicts and not after_conflicts:
-                return True
-            start = position + 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +130,11 @@ class PositionedBlock:
 
 
 class ModelScopeDocumentTransformer:
-    """按确定性结构规则编排 LLM，并生成逐块型号范围派生文档。"""
+    """按确定性结构规则编排正文 LLM，并生成逐块型号范围派生文档。
+
+    标题型号用与正文相同的确定性匹配提取（matcher.find），不再调用 LLM；
+    正文型号事实仍由 LLM 拆分鉴别。
+    """
 
     def __init__(self, analyzer: ProductModelScopeAnalyzer) -> None:
         self._analyzer = analyzer
@@ -172,7 +164,7 @@ class ModelScopeDocumentTransformer:
             }:
                 continue
             if block.type is DocumentBlockType.TITLE:
-                scoped = await self._transform_title(block, matcher, scope_stack)
+                scoped = self._transform_title(block, matcher, scope_stack)
                 output_by_page[positioned.page_index].append(scoped)
                 continue
             if block.type in {DocumentBlockType.TEXT, DocumentBlockType.LIST}:
@@ -224,26 +216,20 @@ class ModelScopeDocumentTransformer:
             pages=pages,
         )
 
-    async def _transform_title(
+    def _transform_title(
         self,
         block: DocumentBlock,
         matcher: ConcreteModelMatcher,
         scope_stack: HeadingScopeStack,
     ) -> ScopedDocumentBlock:
+        """用与正文具体型号相同的确定性方法提取标题中的型号。
+
+        标题文本按白名单确定性匹配出哪些具体型号就声明哪些范围；一个都
+        没匹配到时继承父级范围。不再依赖 LLM 语义判断。
+        """
         inherited_models = scope_stack.parent_models(block.level)
-        mentioned_models = matcher.find(block.text)
-        output = await self._analyzer.judge_heading_scope(
-            block_id=block.id,
-            title=block.text,
-            inherited_models=inherited_models,
-            all_models=matcher.models,
-        )
-        self._validate_heading_output(output, block.id, mentioned_models, matcher)
-        effective_models = (
-            matcher.canonicalize(output.models)
-            if output.decision is HeadingScopeDecision.EXPLICIT
-            else inherited_models
-        )
+        mentioned = matcher.find(block.text)
+        effective_models = mentioned or inherited_models
         scope_stack.push(
             level=block.level,
             models=effective_models,
@@ -276,13 +262,9 @@ class ModelScopeDocumentTransformer:
                 )
                 for item in accumulated
             )
-            mentioned_models = matcher.find(
-                "\n".join(item.block.text for item in accumulated)
-            )
             output = await self._analyzer.classify_body_scope(
                 heading=scope_stack.current_title,
                 inherited_models=scope_stack.current_models,
-                mentioned_models=mentioned_models,
                 all_models=matcher.models,
                 blocks=input_blocks,
                 allow_need_more=allow_need_more,
@@ -296,7 +278,6 @@ class ModelScopeDocumentTransformer:
                         trigger=trigger.block,
                         matcher=matcher,
                         inherited_models=scope_stack.current_models,
-                        mentioned_models=mentioned_models,
                     ),
                     {item.position for item in accumulated},
                 )
@@ -323,22 +304,6 @@ class ModelScopeDocumentTransformer:
         return results
 
     @staticmethod
-    def _validate_heading_output(
-        output: HeadingScopeOutput,
-        block_id: str,
-        mentioned_models: tuple[str, ...],
-        matcher: ConcreteModelMatcher,
-    ) -> None:
-        if output.evidence_block_id != block_id:
-            raise ValueError("LLM returned an invalid heading evidence block")
-        returned = matcher.canonicalize(output.models)
-        if output.decision is HeadingScopeDecision.EXPLICIT:
-            if set(returned) != set(mentioned_models):
-                raise ValueError("explicit heading models must equal models in title")
-        elif mentioned_models:
-            raise ValueError("heading containing concrete models must be explicit")
-
-    @staticmethod
     def _validate_body_evidence(
         output: BodyScopeOutput,
         blocks: tuple[BodyScopeInputBlock, ...],
@@ -355,7 +320,6 @@ class ModelScopeDocumentTransformer:
         trigger: DocumentBlock,
         matcher: ConcreteModelMatcher,
         inherited_models: tuple[str, ...],
-        mentioned_models: tuple[str, ...],
     ) -> tuple[ScopedDocumentBlock, ...]:
         source_references = tuple(
             ScopedBlockSourceReference(
@@ -364,17 +328,14 @@ class ModelScopeDocumentTransformer:
             )
             for item in source_blocks
         )
-        mentioned_keys = {normalized_model_key(model) for model in mentioned_models}
         derived: list[ScopedDocumentBlock] = []
         for position, fragment in enumerate(output.fragments, start=1):
             if fragment.category is BodyScopeFragmentCategory.INHERITED:
                 applicable_models = inherited_models
             else:
+                # canonicalize 验证 LLM 输出的型号存在于白名单并映射回白名单
+                # 原文；白名单外输出由适配器校验并触发有限重试。
                 applicable_models = matcher.canonicalize(fragment.models)
-                if not {
-                    normalized_model_key(model) for model in applicable_models
-                }.issubset(mentioned_keys):
-                    raise ValueError("body fact model was not mentioned in supplied text")
             derived.append(
                 ScopedDocumentBlock(
                     id=DERIVED_SCOPE_ID_TEMPLATE.format(

@@ -9,27 +9,8 @@ from app.agents.product_model_scope_output_schemas import (
     BodyScopeFragmentCategory,
     BodyScopeInputBlock,
     BodyScopeOutput,
-    HeadingScopeDecision,
-    HeadingScopeOutput,
 )
 from app.domain.document_ir import DocumentBlockType
-
-
-def test_heading_output_enforces_decision_cardinality() -> None:
-    with pytest.raises(ValidationError):
-        HeadingScopeOutput(
-            decision=HeadingScopeDecision.INHERIT,
-            models=("M1",),
-            evidence_block_id="h1",
-            reason="非法",
-        )
-    with pytest.raises(ValidationError):
-        HeadingScopeOutput(
-            decision=HeadingScopeDecision.EXPLICIT,
-            models=(),
-            evidence_block_id="h1",
-            reason="非法",
-        )
 
 
 def test_body_input_rejects_non_text_blocks() -> None:

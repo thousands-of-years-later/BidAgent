@@ -8,42 +8,6 @@ from app.domain.document_ir import DocumentBlockType
 from app.domain.product_model_scope import normalized_model_key
 
 
-class HeadingScopeDecision(StrEnum):
-    """标题使用父级范围或声明新的具体型号范围。"""
-
-    INHERIT = "INHERIT"
-    EXPLICIT = "EXPLICIT"
-
-
-class HeadingScopeOutput(BaseModel):
-    """单个标题的严格 LLM JSON 输出。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    decision: HeadingScopeDecision
-    models: tuple[str, ...]
-    evidence_block_id: str = Field(min_length=1)
-    reason: str
-
-    @field_validator("models")
-    @classmethod
-    def normalize_models(cls, models: tuple[str, ...]) -> tuple[str, ...]:
-        stripped = tuple(model.strip() for model in models)
-        if any(not model for model in stripped):
-            raise ValueError("heading models must be concrete")
-        if len({normalized_model_key(model) for model in stripped}) != len(stripped):
-            raise ValueError("heading models must be distinct")
-        return stripped
-
-    @model_validator(mode="after")
-    def validate_decision(self) -> "HeadingScopeOutput":
-        if self.decision is HeadingScopeDecision.INHERIT and self.models:
-            raise ValueError("INHERIT heading must not return models")
-        if self.decision is HeadingScopeDecision.EXPLICIT and not self.models:
-            raise ValueError("EXPLICIT heading requires models")
-        return self
-
-
 class BodyScopeDecision(StrEnum):
     """正文证据是否足以完成型号事实拆分。"""
 

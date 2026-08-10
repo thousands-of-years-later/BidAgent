@@ -88,6 +88,12 @@ class ProductCategoryModel(Base):
             "jsonb_typeof(examples) = 'object'",
             name="ck_product_categories_examples_object",
         ),
+        # 产品使用 (category_id, category_level) 组合外键，将 level=2 要求下沉到数据库。
+        UniqueConstraint(
+            "id",
+            "category_level",
+            name="uq_product_categories_id_level",
+        ),
         UniqueConstraint("name", name="uq_product_categories_name"),
         Index("ix_product_categories_parent", "parent_id"),
         Index("ix_product_categories_status_level", "status", "category_level"),

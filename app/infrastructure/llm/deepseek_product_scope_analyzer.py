@@ -42,6 +42,27 @@ RETRYABLE_LLM_STATUS_CODES = frozenset(
 )
 RETRY_BACKOFF_EXPONENTIAL_BASE = 2
 ModelT = TypeVar("ModelT", bound=BaseModel)
+# 控制台诊断输出分隔线，便于从大量日志中定位 LLM 原始返回内容。
+DIAGNOSTIC_SEPARATOR = "=" * 60
+
+
+def _print_llm_response_content(content: object, reason: str) -> None:
+    """把无法解析的 LLM 原始返回内容输出到控制台，便于人工定位格式问题。
+
+    内容可能较长，按行逐条打印并在首尾加分隔线，避免与其他控制台输出混淆。
+    """
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+    print(f"LLM 原始返回内容无法解析（{reason}），内容如下：", flush=True)
+    print(str(content), flush=True)
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+
+
+def _print_llm_response_body(response: httpx.Response, reason: str) -> None:
+    """把不符合契约的响应体输出到控制台，便于人工定位响应结构问题。"""
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
+    print(f"LLM 响应体不符合契约（{reason}），HTTP {response.status_code}，内容如下：", flush=True)
+    print(response.text, flush=True)
+    print(DIAGNOSTIC_SEPARATOR, flush=True)
 
 
 class DeepSeekProductScopeAnalyzer:
@@ -220,20 +241,32 @@ class DeepSeekProductScopeAnalyzer:
         try:
             body = response.json()
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            _print_llm_response_body(response, "LLM response body is not valid JSON")
             raise ValueError("LLM response body is not valid JSON") from error
 
         try:
             choice = body["choices"][0]
             if choice.get("finish_reason") == "length":
+                content = choice["message"]["content"]
+                _print_llm_response_content(
+                    content,
+                    "LLM JSON output was truncated",
+                )
                 raise ValueError("LLM JSON output was truncated")
             content = choice["message"]["content"]
         except (AttributeError, KeyError, IndexError, TypeError) as error:
+            _print_llm_response_body(response, "LLM response contract is invalid")
             raise ValueError("LLM response contract is invalid") from error
         if not isinstance(content, str) or not content.strip():
+            _print_llm_response_content(content, "LLM returned empty JSON content")
             raise ValueError("LLM returned empty JSON content")
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError as error:
+            _print_llm_response_content(
+                content,
+                "LLM returned invalid JSON content",
+            )
             raise ValueError("LLM returned invalid JSON content") from error
         return output_type.model_validate(parsed)
 
