@@ -243,6 +243,10 @@ async def _exercise_atomic_document_knowledge() -> None:
                     await session.execute(
                         delete(ProductModel).where(ProductModel.id.in_(product_ids))
                     )
+                # 即使业务断言在 product_ids 填充前中断，也必须按不可变文档边界清理。
+                await session.execute(
+                    delete(ProductModel).where(ProductModel.document_id == document_id)
+                )
                 await session.execute(
                     delete(OriDocumentModel).where(OriDocumentModel.id == document_id)
                 )
@@ -450,6 +454,9 @@ async def _exercise_repository() -> None:
                             ProductModel.id.in_(created_product_ids)
                         )
                     )
+                await session.execute(
+                    delete(ProductModel).where(ProductModel.document_id == document_id)
+                )
                 await session.execute(
                     delete(OriDocumentModel).where(OriDocumentModel.id == document_id)
                 )

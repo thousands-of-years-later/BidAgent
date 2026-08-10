@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import math
+import re
+from typing import Self
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+
+from app.domain.category_profile import CategoryProfile, CategoryStatus, CategoryVectorType
+from app.domain.product import (
+    Product,
+    ProductSemanticText,
+    ProductSourceReference,
+    ProductStatus,
+)
+from app.shared.constants import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_EMBEDDING_MODEL,
+    SHA256_HEX_DIGEST_LENGTH,
+)
+
+
+VECTOR_DOCUMENT_ID_MAX_LENGTH = 255
+VECTOR_SOURCE_HASH_PATTERN = re.compile(
+    rf"^[0-9a-f]{{{SHA256_HEX_DIGEST_LENGTH}}}$"
+)
+
+
+def _require_non_blank(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("vector document text must not be blank")
+    return normalized
+
+
+def _require_source_hash(value: str) -> str:
+    normalized = value.strip().lower()
+    if VECTOR_SOURCE_HASH_PATTERN.fullmatch(normalized) is None:
+        raise ValueError("vector source hash must be a SHA-256 hexadecimal value")
+    return normalized
+
+
+def _require_finite_embedding(values: tuple[float, ...]) -> tuple[float, ...]:
+    normalized = tuple(float(value) for value in values)
+    if len(normalized) != DEFAULT_EMBEDDING_DIMENSION:
+        raise ValueError(
+            f"embedding dimension must be {DEFAULT_EMBEDDING_DIMENSION}"
+        )
+    if any(not math.isfinite(value) for value in normalized):
+        raise ValueError("embedding values must be finite")
+    return normalized
+
+
+class CategoryVectorDocument(BaseModel):
+    """类别单个语义面的 ES 文档，同时承载全文检索原文和稠密向量。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=VECTOR_DOCUMENT_ID_MAX_LENGTH)
+    category_id: UUID
+    parent_id: UUID | None = None
+    category_level: int = Field(ge=1)
+    category_status: CategoryStatus
+    category_name: str = Field(min_length=1)
+    keywords: tuple[str, ...] = ()
+    search_boost_terms: tuple[str, ...] = ()
+    vector_type: CategoryVectorType
+    source_text: str = Field(min_length=1)
+    source_hash: str
+    model_name: str = DEFAULT_EMBEDDING_MODEL
+    dimension: int = DEFAULT_EMBEDDING_DIMENSION
+    generation: int = Field(ge=1)
+    embedding: tuple[float, ...]
+
+    @field_validator("document_id", "category_name", "source_text")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        return _require_non_blank(value)
+
+    @field_validator("source_hash")
+    @classmethod
+    def require_hash(cls, value: str) -> str:
+        return _require_source_hash(value)
+
+    @field_validator("embedding")
+    @classmethod
+    def require_embedding(cls, values: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_finite_embedding(values)
+
+    @model_validator(mode="after")
+    def require_embedding_contract(self) -> Self:
+        if self.model_name != DEFAULT_EMBEDDING_MODEL:
+            raise ValueError("unsupported category vector model")
+        if self.dimension != DEFAULT_EMBEDDING_DIMENSION:
+            raise ValueError("unsupported category vector dimension")
+        return self
+
+    @computed_field
+    @property
+    def is_active(self) -> bool:
+        return self.category_status is CategoryStatus.ACTIVE
+
+
+class ProductVectorDocument(BaseModel):
+    """Product 单个语义块的 ES 文档，保留可回溯的原文和来源定位。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=VECTOR_DOCUMENT_ID_MAX_LENGTH)
+    product_id: UUID
+    category_id: UUID
+    source_document_id: UUID
+    product_name: str = Field(min_length=1)
+    product_model: str | None = None
+    product_status: ProductStatus
+    sequence_no: int = Field(ge=1)
+    semantic_text: str = Field(min_length=1)
+    source_hash: str
+    source_refs: tuple[ProductSourceReference, ...] = Field(min_length=1)
+    model_name: str = DEFAULT_EMBEDDING_MODEL
+    dimension: int = DEFAULT_EMBEDDING_DIMENSION
+    generation: int = Field(ge=1)
+    embedding: tuple[float, ...]
+
+    @field_validator("document_id", "product_name", "semantic_text")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        return _require_non_blank(value)
+
+    @field_validator("product_model")
+    @classmethod
+    def normalize_model(cls, value: str | None) -> str | None:
+        return None if value is None else _require_non_blank(value)
+
+    @field_validator("source_hash")
+    @classmethod
+    def require_hash(cls, value: str) -> str:
+        return _require_source_hash(value)
+
+    @field_validator("embedding")
+    @classmethod
+    def require_embedding(cls, values: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_finite_embedding(values)
+
+    @model_validator(mode="after")
+    def require_embedding_contract(self) -> Self:
+        if self.model_name != DEFAULT_EMBEDDING_MODEL:
+            raise ValueError("unsupported product vector model")
+        if self.dimension != DEFAULT_EMBEDDING_DIMENSION:
+            raise ValueError("unsupported product vector dimension")
+        return self
+
+
+class VectorWriteResult(BaseModel):
+    """ES Bulk 单条动作的外部可观察结果，不携带原文或上游响应。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=VECTOR_DOCUMENT_ID_MAX_LENGTH)
+    succeeded: bool
+    retryable: bool = False
+    error_code: str | None = None
+
+    @model_validator(mode="after")
+    def require_consistent_result(self) -> Self:
+        if self.succeeded and (self.retryable or self.error_code is not None):
+            raise ValueError("successful vector write cannot contain an error")
+        if not self.succeeded and not self.error_code:
+            raise ValueError("failed vector write requires an error code")
+        return self
+
+
+class CategoryEmbeddingWorkItem(BaseModel):
+    """持有数据库租约的单个类别同步输入。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: CategoryProfile
+
+
+class ProductEmbeddingWorkItem(BaseModel):
+    """持有数据库租约的单个 Product 语义块同步输入。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    product: Product
+    semantic_text: ProductSemanticText
+
+    @model_validator(mode="after")
+    def require_matching_product(self) -> Self:
+        if self.product.id != self.semantic_text.product_id:
+            raise ValueError("embedding work item product does not match semantic text")
+        return self

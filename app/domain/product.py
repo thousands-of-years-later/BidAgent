@@ -22,7 +22,11 @@ from app.domain.category_profile import (
     CATEGORY_EMBEDDING_DIMENSION,
     CATEGORY_EMBEDDING_MODEL,
 )
-from app.shared.constants import OBJECT_KEY_MAX_LENGTH, SHA256_HEX_DIGEST_LENGTH
+from app.shared.constants import (
+    INITIAL_EMBEDDING_GENERATION,
+    OBJECT_KEY_MAX_LENGTH,
+    SHA256_HEX_DIGEST_LENGTH,
+)
 
 
 # 产品只能挂在现有类别树的第二层；该常量同时用于领域校验和数据库约束。
@@ -247,6 +251,7 @@ class ProductSemanticText(ProductSemanticTextData):
         max_length=PRODUCT_ES_DOCUMENT_ID_MAX_LENGTH,
     )
     embedding_status: ProductEmbeddingStatus
+    embedding_generation: int = Field(default=INITIAL_EMBEDDING_GENERATION, ge=1)
     error_code: str | None = Field(default=None, max_length=PRODUCT_ERROR_CODE_MAX_LENGTH)
     embedded_at: datetime | None = None
     created_at: datetime

@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.shared.constants import (
@@ -21,6 +21,20 @@ from app.shared.constants import (
     DEFAULT_DEEPSEEK_MODEL,
     DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
     DEFAULT_DEEPSEEK_TIMEOUT_SECONDS,
+    DEFAULT_EMBEDDING_BATCH_SIZE,
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_EMBEDDING_MAX_RETRIES,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_EMBEDDING_RETRY_BACKOFF_SECONDS,
+    DEFAULT_EMBEDDING_TIMEOUT_SECONDS,
+    DEFAULT_ELASTICSEARCH_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_ELASTICSEARCH_MAX_RETRIES,
+    DEFAULT_ELASTICSEARCH_READ_TIMEOUT_SECONDS,
+    DEFAULT_ELASTICSEARCH_RETRY_BACKOFF_SECONDS,
+    DEFAULT_ELASTICSEARCH_URL,
+    DEFAULT_EMBEDDING_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_EMBEDDING_WORKER_LEASE_SECONDS,
+    DEFAULT_EMBEDDING_WORKER_POLL_INTERVAL_SECONDS,
     DEFAULT_MINERU_BASE_URL,
     DEFAULT_MINERU_BACKEND,
     DEFAULT_MINERU_CONNECT_TIMEOUT_SECONDS,
@@ -37,6 +51,8 @@ from app.shared.constants import (
     DEFAULT_SCOPE_WORKER_LEASE_SECONDS,
     DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
     DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH,
+    MAX_EMBEDDING_BATCH_SIZE,
+    SUPPORTED_EMBEDDING_DIMENSIONS,
 )
 
 
@@ -160,6 +176,83 @@ class Settings(BaseSettings):
         validation_alias="DEEPSEEK_MAX_INPUT_CHARACTERS",
         gt=0,
     )
+    embedding_base_url: HttpUrl | None = Field(
+        default=None,
+        validation_alias="EMBEDDING_BASE_URL",
+    )
+    embedding_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="EMBEDDING_API_KEY",
+    )
+    embedding_model: str = Field(
+        default=DEFAULT_EMBEDDING_MODEL,
+        validation_alias="EMBEDDING_MODEL",
+        min_length=1,
+    )
+    embedding_dimension: int = Field(
+        default=DEFAULT_EMBEDDING_DIMENSION,
+        validation_alias="EMBEDDING_DIMENSION",
+    )
+    embedding_batch_size: int = Field(
+        default=DEFAULT_EMBEDDING_BATCH_SIZE,
+        validation_alias="EMBEDDING_BATCH_SIZE",
+        ge=1,
+        le=MAX_EMBEDDING_BATCH_SIZE,
+    )
+    embedding_timeout_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_TIMEOUT_SECONDS,
+        validation_alias="EMBEDDING_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    embedding_max_retries: int = Field(
+        default=DEFAULT_EMBEDDING_MAX_RETRIES,
+        validation_alias="EMBEDDING_MAX_RETRIES",
+        ge=0,
+    )
+    embedding_retry_backoff_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_RETRY_BACKOFF_SECONDS,
+        validation_alias="EMBEDDING_RETRY_BACKOFF_SECONDS",
+        ge=0,
+    )
+    elasticsearch_url: HttpUrl = Field(
+        default=DEFAULT_ELASTICSEARCH_URL,
+        validation_alias="ELASTICSEARCH_URL",
+    )
+    elasticsearch_connect_timeout_seconds: float = Field(
+        default=DEFAULT_ELASTICSEARCH_CONNECT_TIMEOUT_SECONDS,
+        validation_alias="ELASTICSEARCH_CONNECT_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    elasticsearch_read_timeout_seconds: float = Field(
+        default=DEFAULT_ELASTICSEARCH_READ_TIMEOUT_SECONDS,
+        validation_alias="ELASTICSEARCH_READ_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    elasticsearch_max_retries: int = Field(
+        default=DEFAULT_ELASTICSEARCH_MAX_RETRIES,
+        validation_alias="ELASTICSEARCH_MAX_RETRIES",
+        ge=0,
+    )
+    elasticsearch_retry_backoff_seconds: float = Field(
+        default=DEFAULT_ELASTICSEARCH_RETRY_BACKOFF_SECONDS,
+        validation_alias="ELASTICSEARCH_RETRY_BACKOFF_SECONDS",
+        ge=0,
+    )
+    embedding_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="EMBEDDING_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    embedding_worker_lease_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_WORKER_LEASE_SECONDS,
+        validation_alias="EMBEDDING_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    embedding_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="EMBEDDING_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
     scope_worker_poll_interval_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
         validation_alias="SCOPE_WORKER_POLL_INTERVAL_SECONDS",
@@ -204,6 +297,27 @@ class Settings(BaseSettings):
         default=Path(DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH),
         validation_alias="PRODUCT_CHUNK_TOKENIZER_PATH",
     )
+
+    @model_validator(mode="after")
+    def validate_embedding_configuration(self) -> Settings:
+        """保证远程地址与密钥成组出现，并限制为模型实际支持的维度。"""
+        if (self.embedding_base_url is None) != (self.embedding_api_key is None):
+            raise ValueError(
+                "EMBEDDING_BASE_URL and EMBEDDING_API_KEY must be configured together"
+            )
+        if self.embedding_dimension not in SUPPORTED_EMBEDDING_DIMENSIONS:
+            raise ValueError(
+                "EMBEDDING_DIMENSION is not supported by text-embedding-v4"
+            )
+        if self.embedding_model != DEFAULT_EMBEDDING_MODEL:
+            raise ValueError(
+                f"EMBEDDING_MODEL must be {DEFAULT_EMBEDDING_MODEL}"
+            )
+        if self.embedding_worker_heartbeat_seconds >= self.embedding_worker_lease_seconds:
+            raise ValueError(
+                "EMBEDDING_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
+        return self
 
 
 @lru_cache

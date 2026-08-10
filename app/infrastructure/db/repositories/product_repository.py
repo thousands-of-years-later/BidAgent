@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update as sql_update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +26,7 @@ from app.domain.product import (
     ProductSpecificationData,
     build_product_semantic_es_document_id,
 )
+from app.domain.vector_index import ProductEmbeddingWorkItem
 from app.infrastructure.db.models.category_profile import ProductCategoryModel
 from app.infrastructure.db.models.ori_document import OriDocumentModel
 from app.infrastructure.db.models.product import (
@@ -37,6 +38,12 @@ from app.shared.exceptions import (
     InvalidProductError,
     PersistenceError,
     ProductPersistenceConflictError,
+)
+from app.shared.constants import (
+    EMBEDDING_GENERATION_INCREMENT,
+    EMBEDDING_LEASE_OWNER_MAX_LENGTH,
+    INITIAL_EMBEDDING_GENERATION,
+    MAX_EMBEDDING_BATCH_SIZE,
 )
 
 
@@ -262,6 +269,8 @@ class SqlAlchemyProductRepository:
         *,
         sequence_no: int,
         source_hash: str,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> Product:
         """核对语义输入摘要后记录单块 ES 成功，并更新产品聚合状态。"""
         normalized_hash = self._validate_embedding_writeback(
@@ -273,6 +282,11 @@ class SqlAlchemyProductRepository:
             async with self._session.begin():
                 product = await self._get_locked_product(product_id)
                 semantic = await self._get_locked_semantic(product_id, sequence_no)
+                self._require_embedding_claim(
+                    semantic,
+                    worker_id=worker_id,
+                    generation=generation,
+                )
                 if semantic.source_hash != normalized_hash:
                     raise ProductPersistenceConflictError(
                         "Embedding source hash does not match current semantic text"
@@ -282,6 +296,8 @@ class SqlAlchemyProductRepository:
                     semantic.error_code = None
                     semantic.embedded_at = timestamp
                     semantic.updated_at = timestamp
+                semantic.embedding_lease_owner = None
+                semantic.embedding_lease_until = None
                 await self._session.flush()
                 statuses = tuple(
                     await self._session.scalars(
@@ -303,6 +319,8 @@ class SqlAlchemyProductRepository:
         *,
         sequence_no: int,
         error_code: str,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> Product:
         """只保存受限错误类型并将语义块及产品聚合状态标记为失败。"""
         normalized_code = error_code.strip()
@@ -315,7 +333,14 @@ class SqlAlchemyProductRepository:
             async with self._session.begin():
                 product = await self._get_locked_product(product_id)
                 semantic = await self._get_locked_semantic(product_id, sequence_no)
+                self._require_embedding_claim(
+                    semantic,
+                    worker_id=worker_id,
+                    generation=generation,
+                )
                 semantic.embedding_status = ProductEmbeddingStatus.FAILED.value
+                semantic.embedding_lease_owner = None
+                semantic.embedding_lease_until = None
                 semantic.error_code = normalized_code
                 semantic.embedded_at = None
                 semantic.updated_at = timestamp
@@ -325,6 +350,159 @@ class SqlAlchemyProductRepository:
         except SQLAlchemyError as error:
             raise PersistenceError("Product embedding failure save failed") from error
         return self._to_product(product)
+
+    async def claim_embedding_batch(
+        self,
+        worker_id: str,
+        lease_until: datetime,
+        *,
+        limit: int,
+    ) -> tuple[ProductEmbeddingWorkItem, ...]:
+        """跳锁领取最多一个远程 Embedding 批次的语义块。"""
+        normalized_worker_id = self._validate_lease(worker_id, lease_until)
+        if not 1 <= limit <= MAX_EMBEDDING_BATCH_SIZE:
+            raise ValueError("embedding claim limit is invalid")
+        claim_time = self._now()
+        try:
+            async with self._session.begin():
+                semantics = list(
+                    (
+                        await self._session.scalars(
+                            select(ProductSemanticTextModel)
+                            .where(
+                                ProductSemanticTextModel.embedding_status
+                                == ProductEmbeddingStatus.DIRTY.value,
+                                or_(
+                                    ProductSemanticTextModel.embedding_lease_until.is_(
+                                        None
+                                    ),
+                                    ProductSemanticTextModel.embedding_lease_until
+                                    < claim_time,
+                                ),
+                            )
+                            .order_by(
+                                ProductSemanticTextModel.updated_at,
+                                ProductSemanticTextModel.id,
+                            )
+                            .with_for_update(skip_locked=True)
+                            .limit(limit)
+                        )
+                    ).all()
+                )
+                if not semantics:
+                    return ()
+                for semantic in semantics:
+                    semantic.embedding_lease_owner = normalized_worker_id
+                    semantic.embedding_lease_until = lease_until
+                product_ids = {semantic.product_id for semantic in semantics}
+                products = list(
+                    (
+                        await self._session.scalars(
+                            select(ProductModel).where(ProductModel.id.in_(product_ids))
+                        )
+                    ).all()
+                )
+                await self._session.flush()
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product embedding batch claim failed") from error
+        products_by_id = {product.id: product for product in products}
+        if set(products_by_id) != product_ids:
+            raise PersistenceError("Claimed semantic text has no product")
+        return tuple(
+            ProductEmbeddingWorkItem(
+                product=self._to_product(products_by_id[semantic.product_id]),
+                semantic_text=self._to_semantic_text(semantic),
+            )
+            for semantic in semantics
+        )
+
+    async def renew_embedding_leases(
+        self,
+        semantic_text_ids: tuple[UUID, ...],
+        worker_id: str,
+        lease_until: datetime,
+    ) -> int:
+        normalized_worker_id = self._validate_lease(worker_id, lease_until)
+        if not semantic_text_ids:
+            return 0
+        try:
+            async with self._session.begin():
+                result = await self._session.execute(
+                    sql_update(ProductSemanticTextModel)
+                    .where(
+                        ProductSemanticTextModel.id.in_(semantic_text_ids),
+                        ProductSemanticTextModel.embedding_status
+                        == ProductEmbeddingStatus.DIRTY.value,
+                        ProductSemanticTextModel.embedding_lease_owner
+                        == normalized_worker_id,
+                    )
+                    .values(embedding_lease_until=lease_until)
+                )
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product embedding lease renewal failed") from error
+        return result.rowcount
+
+    async def release_embedding_leases(
+        self,
+        semantic_text_ids: tuple[UUID, ...],
+        worker_id: str,
+    ) -> int:
+        normalized_worker_id = self._validate_worker_id(worker_id)
+        if not semantic_text_ids:
+            return 0
+        try:
+            async with self._session.begin():
+                result = await self._session.execute(
+                    sql_update(ProductSemanticTextModel)
+                    .where(
+                        ProductSemanticTextModel.id.in_(semantic_text_ids),
+                        ProductSemanticTextModel.embedding_status
+                        == ProductEmbeddingStatus.DIRTY.value,
+                        ProductSemanticTextModel.embedding_lease_owner
+                        == normalized_worker_id,
+                    )
+                    .values(
+                        embedding_lease_owner=None,
+                        embedding_lease_until=None,
+                    )
+                )
+        except SQLAlchemyError as error:
+            raise PersistenceError("Product embedding lease release failed") from error
+        return result.rowcount
+
+    def _validate_lease(self, worker_id: str, lease_until: datetime) -> str:
+        normalized_worker_id = self._validate_worker_id(worker_id)
+        if lease_until.tzinfo is None or lease_until <= self._now():
+            raise ValueError("embedding lease deadline must be a future aware datetime")
+        return normalized_worker_id
+
+    @staticmethod
+    def _validate_worker_id(worker_id: str) -> str:
+        normalized = worker_id.strip()
+        if not normalized or len(normalized) > EMBEDDING_LEASE_OWNER_MAX_LENGTH:
+            raise ValueError("embedding worker id is invalid")
+        return normalized
+
+    @classmethod
+    def _require_embedding_claim(
+        cls,
+        semantic: ProductSemanticTextModel,
+        *,
+        worker_id: str | None,
+        generation: int | None,
+    ) -> None:
+        if worker_id is None and generation is None:
+            return
+        if worker_id is None or generation is None:
+            raise ProductPersistenceConflictError(
+                "Embedding writeback requires worker and generation together"
+            )
+        if (
+            semantic.embedding_status != ProductEmbeddingStatus.DIRTY.value
+            or semantic.embedding_generation != generation
+            or semantic.embedding_lease_owner != cls._validate_worker_id(worker_id)
+        ):
+            raise ProductPersistenceConflictError("Embedding claim is stale or lost")
 
     async def _replace_semantic_texts_locked(
         self,
@@ -371,6 +549,9 @@ class SqlAlchemyProductRepository:
                         data.sequence_no,
                     ),
                     embedding_status=ProductEmbeddingStatus.DIRTY.value,
+                    embedding_generation=INITIAL_EMBEDDING_GENERATION,
+                    embedding_lease_owner=None,
+                    embedding_lease_until=None,
                     error_code=None,
                     embedded_at=None,
                     created_at=timestamp,
@@ -392,9 +573,12 @@ class SqlAlchemyProductRepository:
                     model.embedding_model = data.embedding_model
                     model.embedding_dimension = data.embedding_dimension
                     model.updated_at = timestamp
-                if vector_input_changed:
+                if vector_input_changed or evidence_changed:
                     changed = True
                     model.embedding_status = ProductEmbeddingStatus.DIRTY.value
+                    model.embedding_generation += EMBEDDING_GENERATION_INCREMENT
+                    model.embedding_lease_owner = None
+                    model.embedding_lease_until = None
                     model.error_code = None
                     model.embedded_at = None
             persisted.append(model)
@@ -633,6 +817,7 @@ class SqlAlchemyProductRepository:
                 embedding_dimension=model.embedding_dimension,
                 es_document_id=model.es_document_id,
                 embedding_status=model.embedding_status,
+                embedding_generation=model.embedding_generation,
                 error_code=model.error_code,
                 embedded_at=model.embedded_at,
                 created_at=model.created_at,

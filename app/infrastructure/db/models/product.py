@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     CHAR,
     CheckConstraint,
     DateTime,
@@ -38,7 +39,12 @@ from app.domain.product import (
     ProductStatus,
 )
 from app.infrastructure.db.base import Base
-from app.shared.constants import OBJECT_KEY_MAX_LENGTH, SHA256_HEX_DIGEST_LENGTH
+from app.shared.constants import (
+    EMBEDDING_LEASE_OWNER_MAX_LENGTH,
+    INITIAL_EMBEDDING_GENERATION,
+    OBJECT_KEY_MAX_LENGTH,
+    SHA256_HEX_DIGEST_LENGTH,
+)
 
 
 PRODUCT_STATUS_MAX_LENGTH = 16
@@ -180,6 +186,18 @@ class ProductSemanticTextModel(Base):
             name="ck_product_semantic_texts_embedding_status",
         ),
         CheckConstraint(
+            "embedding_generation >= 1",
+            name="ck_product_semantic_texts_embedding_generation_positive",
+        ),
+        CheckConstraint(
+            "(embedding_lease_owner IS NULL) = (embedding_lease_until IS NULL)",
+            name="ck_product_semantic_texts_embedding_lease_pair",
+        ),
+        CheckConstraint(
+            "embedding_lease_owner IS NULL OR embedding_status = 'DIRTY'",
+            name="ck_product_semantic_texts_embedding_lease_dirty",
+        ),
+        CheckConstraint(
             "(embedding_status = 'DIRTY' AND error_code IS NULL AND embedded_at IS NULL) "
             "OR (embedding_status = 'READY' AND error_code IS NULL "
             "AND embedded_at IS NOT NULL) "
@@ -205,6 +223,12 @@ class ProductSemanticTextModel(Base):
             "ix_product_semantic_texts_embedding_status",
             "embedding_status",
         ),
+        Index(
+            "ix_product_semantic_texts_embedding_claim",
+            "embedding_status",
+            "embedding_lease_until",
+            "updated_at",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
@@ -229,6 +253,17 @@ class ProductSemanticTextModel(Base):
     )
     embedding_status: Mapped[str] = mapped_column(
         String(PRODUCT_EMBEDDING_STATUS_MAX_LENGTH), nullable=False
+    )
+    embedding_generation: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=INITIAL_EMBEDDING_GENERATION,
+    )
+    embedding_lease_owner: Mapped[str | None] = mapped_column(
+        String(EMBEDDING_LEASE_OWNER_MAX_LENGTH), nullable=True
+    )
+    embedding_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     error_code: Mapped[str | None] = mapped_column(
         String(PRODUCT_ERROR_CODE_MAX_LENGTH), nullable=True

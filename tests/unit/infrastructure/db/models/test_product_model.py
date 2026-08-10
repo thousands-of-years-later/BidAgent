@@ -30,6 +30,11 @@ def test_semantic_table_uses_one_semantic_kind_and_global_document_order() -> No
 
     assert {"semantic_key", "semantic_type", "metadata"}.isdisjoint(columns)
     assert "sequence_no" in columns
+    assert {
+        "embedding_generation",
+        "embedding_lease_owner",
+        "embedding_lease_until",
+    }.issubset(columns)
     unique_columns = {
         tuple(constraint.columns.keys())
         for constraint in ProductSemanticTextModel.__table__.constraints

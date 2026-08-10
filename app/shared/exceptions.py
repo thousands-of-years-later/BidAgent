@@ -47,3 +47,23 @@ class ProductPersistenceConflictError(Exception):
 
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
+
+
+class EmbeddingResponseError(Exception):
+    """远程 Embedding 成功响应不满足数量、索引或向量维度契约。"""
+
+
+class VectorIndexError(Exception):
+    """Elasticsearch 向量投影失败基类。"""
+
+
+class VectorIndexUnavailableError(VectorIndexError):
+    """Elasticsearch 网络或可重试服务端错误耗尽重试。"""
+
+
+class VectorIndexContractError(VectorIndexError):
+    """已存在索引的映射与当前应用契约不兼容。"""
+
+
+class VectorIndexResponseError(VectorIndexError):
+    """Elasticsearch 响应结构无法与请求动作确定性对应。"""

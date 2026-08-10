@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from app.domain.product import (
     ProductSpecification,
     ProductSpecificationData,
 )
+from app.domain.vector_index import ProductEmbeddingWorkItem
 
 
 @runtime_checkable
@@ -61,6 +63,8 @@ class ProductRepository(Protocol):
         *,
         sequence_no: int,
         source_hash: str,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> Product: ...
 
     async def mark_embedding_failed(
@@ -69,4 +73,27 @@ class ProductRepository(Protocol):
         *,
         sequence_no: int,
         error_code: str,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> Product: ...
+
+    async def claim_embedding_batch(
+        self,
+        worker_id: str,
+        lease_until: datetime,
+        *,
+        limit: int,
+    ) -> tuple[ProductEmbeddingWorkItem, ...]: ...
+
+    async def renew_embedding_leases(
+        self,
+        semantic_text_ids: tuple[UUID, ...],
+        worker_id: str,
+        lease_until: datetime,
+    ) -> int: ...
+
+    async def release_embedding_leases(
+        self,
+        semantic_text_ids: tuple[UUID, ...],
+        worker_id: str,
+    ) -> int: ...

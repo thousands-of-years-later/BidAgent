@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from app.domain.category_profile import (
     CategoryProfile,
     CategoryProfileData,
 )
+from app.domain.vector_index import CategoryEmbeddingWorkItem
 
 
 @runtime_checkable
@@ -43,6 +45,44 @@ class CategoryProfileRepository(Protocol):
         self,
         category_id: UUID,
         metadata: tuple[CategoryEmbeddingMetadata, ...],
+        *,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> CategoryProfile: ...
 
-    async def mark_embedding_failed(self, category_id: UUID) -> None: ...
+    async def mark_embedding_failed(
+        self,
+        category_id: UUID,
+        *,
+        worker_id: str | None = None,
+        generation: int | None = None,
+    ) -> None: ...
+
+    async def claim_next_embedding(
+        self,
+        worker_id: str,
+        lease_until: datetime,
+    ) -> CategoryEmbeddingWorkItem | None: ...
+
+    async def renew_embedding_lease(
+        self,
+        category_id: UUID,
+        worker_id: str,
+        generation: int,
+        lease_until: datetime,
+    ) -> bool: ...
+
+    async def release_embedding_lease(
+        self,
+        category_id: UUID,
+        worker_id: str,
+        generation: int,
+    ) -> bool: ...
+
+    async def mark_embedding_not_applicable(
+        self,
+        category_id: UUID,
+        *,
+        worker_id: str,
+        generation: int,
+    ) -> CategoryProfile: ...

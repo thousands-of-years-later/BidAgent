@@ -9,3 +9,5 @@
 .pytest_cache/
 __pycache__/
 *.py[cod]
+# Manually downloaded Elasticsearch plugins
+vendor/elasticsearch-plugins/*.zip

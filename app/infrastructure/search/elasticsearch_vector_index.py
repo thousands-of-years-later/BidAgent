@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from http import HTTPStatus
+from typing import Any
+
+import httpx
+
+from app.domain.category_profile import (
+    CategoryProfile,
+    CategoryVectorType,
+    build_category_vector_es_document_id,
+)
+from app.domain.vector_index import (
+    CategoryVectorDocument,
+    ProductVectorDocument,
+    VectorWriteResult,
+)
+from app.shared.constants import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_ELASTICSEARCH_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_ELASTICSEARCH_MAX_RETRIES,
+    DEFAULT_ELASTICSEARCH_READ_TIMEOUT_SECONDS,
+    DEFAULT_ELASTICSEARCH_RETRY_BACKOFF_SECONDS,
+)
+from app.shared.exceptions import (
+    VectorIndexContractError,
+    VectorIndexResponseError,
+    VectorIndexUnavailableError,
+)
+
+
+DEFAULT_VECTOR_INDEX_PREFIX = "bid-agent"
+VECTOR_INDEX_SCHEMA_VERSION = 1
+CATEGORY_VECTOR_INDEX_NAME = (
+    f"{DEFAULT_VECTOR_INDEX_PREFIX}-category-vectors-v{VECTOR_INDEX_SCHEMA_VERSION}"
+)
+PRODUCT_VECTOR_INDEX_NAME = (
+    f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-v{VECTOR_INDEX_SCHEMA_VERSION}"
+)
+CATEGORY_VECTOR_READ_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-category-vectors-read"
+CATEGORY_VECTOR_WRITE_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-category-vectors-write"
+PRODUCT_VECTOR_READ_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-read"
+PRODUCT_VECTOR_WRITE_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-write"
+LEXICAL_INDEX_ANALYZER = "ik_max_word"
+LEXICAL_SEARCH_ANALYZER = "ik_smart"
+VECTOR_INDEX_TYPE = "int8_hnsw"
+VECTOR_SIMILARITY = "cosine"
+EXTERNAL_VERSION_TYPE = "external_gte"
+BULK_CONTENT_TYPE = "application/x-ndjson"
+RETRY_BACKOFF_EXPONENTIAL_BASE = 2
+RETRYABLE_ES_STATUS_CODES = frozenset(
+    {
+        HTTPStatus.REQUEST_TIMEOUT,
+        HTTPStatus.TOO_MANY_REQUESTS,
+        HTTPStatus.BAD_GATEWAY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        HTTPStatus.GATEWAY_TIMEOUT,
+    }
+)
+
+
+def _text_mapping(*, keyword_subfield: bool = False) -> dict[str, object]:
+    mapping: dict[str, object] = {
+        "type": "text",
+        "analyzer": LEXICAL_INDEX_ANALYZER,
+        "search_analyzer": LEXICAL_SEARCH_ANALYZER,
+    }
+    if keyword_subfield:
+        mapping["fields"] = {"raw": {"type": "keyword", "ignore_above": 512}}
+    return mapping
+
+
+def _embedding_mapping() -> dict[str, object]:
+    return {
+        "type": "dense_vector",
+        "dims": DEFAULT_EMBEDDING_DIMENSION,
+        "index": True,
+        "similarity": VECTOR_SIMILARITY,
+        "index_options": {"type": VECTOR_INDEX_TYPE},
+    }
+
+
+def _contains_contract(actual: object, expected: object) -> bool:
+    """允许 ES 补充默认映射参数，但要求应用声明的每个契约值完全一致。"""
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping):
+            return False
+        return all(
+            key in actual and _contains_contract(actual[key], expected_value)
+            for key, expected_value in expected.items()
+        )
+    return actual == expected
+
+
+CATEGORY_INDEX_BODY: dict[str, object] = {
+    "mappings": {
+        "dynamic": "strict",
+        "properties": {
+            "document_id": {"type": "keyword"},
+            "category_id": {"type": "keyword"},
+            "parent_id": {"type": "keyword"},
+            "category_level": {"type": "short"},
+            "category_status": {"type": "keyword"},
+            "category_name": _text_mapping(keyword_subfield=True),
+            "keywords": _text_mapping(keyword_subfield=True),
+            "search_boost_terms": _text_mapping(keyword_subfield=True),
+            "vector_type": {"type": "keyword"},
+            "source_text": _text_mapping(),
+            "source_hash": {"type": "keyword"},
+            "model_name": {"type": "keyword"},
+            "dimension": {"type": "short"},
+            "generation": {"type": "long"},
+            "embedding": _embedding_mapping(),
+            "is_active": {"type": "boolean"},
+            "indexed_at": {"type": "date"},
+        },
+    },
+    "aliases": {
+        CATEGORY_VECTOR_READ_ALIAS: {},
+        CATEGORY_VECTOR_WRITE_ALIAS: {"is_write_index": True},
+    },
+}
+
+
+PRODUCT_INDEX_BODY: dict[str, object] = {
+    "mappings": {
+        "dynamic": "strict",
+        "properties": {
+            "document_id": {"type": "keyword"},
+            "product_id": {"type": "keyword"},
+            "category_id": {"type": "keyword"},
+            "source_document_id": {"type": "keyword"},
+            "product_name": _text_mapping(keyword_subfield=True),
+            "product_model": _text_mapping(keyword_subfield=True),
+            "product_status": {"type": "keyword"},
+            "sequence_no": {"type": "integer"},
+            "semantic_text": _text_mapping(),
+            "source_hash": {"type": "keyword"},
+            "source_refs": {"type": "object", "enabled": False},
+            "model_name": {"type": "keyword"},
+            "dimension": {"type": "short"},
+            "generation": {"type": "long"},
+            "embedding": _embedding_mapping(),
+            "indexed_at": {"type": "date"},
+        },
+    },
+    "aliases": {
+        PRODUCT_VECTOR_READ_ALIAS: {},
+        PRODUCT_VECTOR_WRITE_ALIAS: {"is_write_index": True},
+    },
+}
+
+
+class ElasticsearchVectorIndex:
+    """使用版本化索引和确定性外部版本写入全文及稠密向量文档。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        client: httpx.AsyncClient | None = None,
+        connect_timeout_seconds: float = DEFAULT_ELASTICSEARCH_CONNECT_TIMEOUT_SECONDS,
+        read_timeout_seconds: float = DEFAULT_ELASTICSEARCH_READ_TIMEOUT_SECONDS,
+        max_retries: int = DEFAULT_ELASTICSEARCH_MAX_RETRIES,
+        retry_backoff_seconds: float = DEFAULT_ELASTICSEARCH_RETRY_BACKOFF_SECONDS,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not base_url.strip():
+            raise ValueError("Elasticsearch base URL must not be blank")
+        if (
+            connect_timeout_seconds <= 0
+            or read_timeout_seconds <= 0
+            or max_retries < 0
+            or retry_backoff_seconds < 0
+        ):
+            raise ValueError("Elasticsearch retry configuration is invalid")
+        self._base_url = base_url.rstrip("/")
+        self._client = client
+        self._timeout = httpx.Timeout(
+            connect=connect_timeout_seconds,
+            read=read_timeout_seconds,
+            write=read_timeout_seconds,
+            pool=connect_timeout_seconds,
+        )
+        self._max_retries = max_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
+        self._now = now or (lambda: datetime.now(UTC))
+
+    async def ensure_indices(self) -> None:
+        """只创建缺失索引；已有索引映射不兼容时拒绝静默修改。"""
+        await self._ensure_index(CATEGORY_VECTOR_INDEX_NAME, CATEGORY_INDEX_BODY)
+        await self._ensure_index(PRODUCT_VECTOR_INDEX_NAME, PRODUCT_INDEX_BODY)
+
+    async def upsert_category_documents(
+        self,
+        documents: tuple[CategoryVectorDocument, ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        return await self._bulk_models(CATEGORY_VECTOR_WRITE_ALIAS, documents)
+
+    async def deactivate_category_documents(
+        self,
+        category: CategoryProfile,
+    ) -> tuple[VectorWriteResult, ...]:
+        """用高代次不可检索占位文档覆盖六类旧向量，防止延迟任务写活。"""
+        indexed_at = self._format_datetime(self._now())
+        actions: list[tuple[str, int, dict[str, object]]] = []
+        for vector_type in CategoryVectorType:
+            document_id = build_category_vector_es_document_id(category.id, vector_type)
+            actions.append(
+                (
+                    document_id,
+                    category.embedding_generation,
+                    {
+                        "document_id": document_id,
+                        "category_id": str(category.id),
+                        "parent_id": (
+                            str(category.parent_id)
+                            if category.parent_id is not None
+                            else None
+                        ),
+                        "category_level": category.category_level,
+                        "category_status": category.status.value,
+                        "category_name": category.name,
+                        "keywords": list(category.keywords),
+                        "search_boost_terms": list(category.search_boost_terms),
+                        "vector_type": vector_type.value,
+                        "generation": category.embedding_generation,
+                        "is_active": False,
+                        "indexed_at": indexed_at,
+                    },
+                )
+            )
+        return await self._bulk_actions(CATEGORY_VECTOR_WRITE_ALIAS, tuple(actions))
+
+    async def upsert_product_documents(
+        self,
+        documents: tuple[ProductVectorDocument, ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        return await self._bulk_models(PRODUCT_VECTOR_WRITE_ALIAS, documents)
+
+    async def _ensure_index(
+        self,
+        index_name: str,
+        body: Mapping[str, object],
+    ) -> None:
+        response = await self._request("GET", f"/{index_name}")
+        if response.status_code == HTTPStatus.NOT_FOUND:
+            created = await self._request("PUT", f"/{index_name}", json_body=body)
+            if not created.is_success:
+                raise VectorIndexContractError(
+                    f"Elasticsearch index creation failed with status {created.status_code}"
+                )
+            return
+        if not response.is_success:
+            raise VectorIndexUnavailableError(
+                f"Elasticsearch index lookup failed with status {response.status_code}"
+            )
+        self._validate_existing_mapping(index_name, response, body)
+
+    @staticmethod
+    def _validate_existing_mapping(
+        index_name: str,
+        response: httpx.Response,
+        expected_body: Mapping[str, object],
+    ) -> None:
+        try:
+            actual_index = response.json()[index_name]
+            actual_mapping = actual_index["mappings"]
+            actual_aliases = actual_index["aliases"]
+            expected_mapping = expected_body["mappings"]
+            expected_aliases = expected_body["aliases"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexContractError(
+                "Existing Elasticsearch index mapping response is invalid"
+            ) from error
+        if not _contains_contract(
+            actual_mapping,
+            expected_mapping,
+        ) or not _contains_contract(actual_aliases, expected_aliases):
+            raise VectorIndexContractError(
+                "Existing Elasticsearch index mapping is incompatible"
+            )
+
+    async def _bulk_models(
+        self,
+        write_alias: str,
+        documents: tuple[CategoryVectorDocument | ProductVectorDocument, ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        indexed_at = self._format_datetime(self._now())
+        actions = tuple(
+            (
+                document.document_id,
+                document.generation,
+                {
+                    **document.model_dump(mode="json"),
+                    "indexed_at": indexed_at,
+                },
+            )
+            for document in documents
+        )
+        return await self._bulk_actions(write_alias, actions)
+
+    async def _bulk_actions(
+        self,
+        write_alias: str,
+        actions: tuple[tuple[str, int, dict[str, object]], ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        if not actions:
+            raise ValueError("Elasticsearch bulk actions must not be empty")
+        pending = list(range(len(actions)))
+        results: dict[int, VectorWriteResult] = {}
+        for attempt in range(self._max_retries + 1):
+            subset = tuple(actions[index] for index in pending)
+            response = await self._post_bulk(write_alias, subset)
+            parsed = self._parse_bulk(response, subset)
+            next_pending: list[int] = []
+            for original_index, result in zip(pending, parsed, strict=True):
+                if result.retryable and attempt < self._max_retries:
+                    next_pending.append(original_index)
+                else:
+                    results[original_index] = result
+            if not next_pending:
+                break
+            pending = next_pending
+            await asyncio.sleep(
+                self._retry_backoff_seconds
+                * (RETRY_BACKOFF_EXPONENTIAL_BASE**attempt)
+            )
+        return tuple(results[index] for index in range(len(actions)))
+
+    async def _post_bulk(
+        self,
+        write_alias: str,
+        actions: tuple[tuple[str, int, dict[str, object]], ...],
+    ) -> httpx.Response:
+        lines: list[str] = []
+        for document_id, generation, source in actions:
+            lines.append(
+                json.dumps(
+                    {
+                        "index": {
+                            "_id": document_id,
+                            "version": generation,
+                            "version_type": EXTERNAL_VERSION_TYPE,
+                        }
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            lines.append(
+                json.dumps(source, ensure_ascii=False, separators=(",", ":"))
+            )
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        return await self._request(
+            "POST",
+            f"/{write_alias}/_bulk",
+            content=payload,
+            params={"refresh": "wait_for"},
+            headers={"Content-Type": BULK_CONTENT_TYPE},
+        )
+
+    @staticmethod
+    def _parse_bulk(
+        response: httpx.Response,
+        actions: tuple[tuple[str, int, dict[str, object]], ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        if not response.is_success:
+            retryable = response.status_code in RETRYABLE_ES_STATUS_CODES
+            return tuple(
+                VectorWriteResult(
+                    document_id=document_id,
+                    succeeded=False,
+                    retryable=retryable,
+                    error_code=f"ELASTICSEARCH_{response.status_code}",
+                )
+                for document_id, _, _ in actions
+            )
+        try:
+            items = response.json()["items"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch bulk response does not contain items"
+            ) from error
+        if not isinstance(items, list) or len(items) != len(actions):
+            raise VectorIndexResponseError(
+                "Elasticsearch bulk result count does not match actions"
+            )
+        results: list[VectorWriteResult] = []
+        for (document_id, _, _), item in zip(actions, items, strict=True):
+            try:
+                action_result = item["index"]
+                status = action_result["status"]
+            except (KeyError, TypeError) as error:
+                raise VectorIndexResponseError(
+                    "Elasticsearch bulk item is invalid"
+                ) from error
+            if not isinstance(status, int):
+                raise VectorIndexResponseError(
+                    "Elasticsearch bulk item status is invalid"
+                )
+            succeeded = HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES
+            results.append(
+                VectorWriteResult(
+                    document_id=document_id,
+                    succeeded=succeeded,
+                    retryable=(not succeeded and status in RETRYABLE_ES_STATUS_CODES),
+                    error_code=None if succeeded else f"ELASTICSEARCH_{status}",
+                )
+            )
+        return tuple(results)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, object] | None = None,
+        content: bytes | None = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._send(
+                    method,
+                    path,
+                    json_body=json_body,
+                    content=content,
+                    params=params,
+                    headers=headers,
+                )
+                if response.status_code not in RETRYABLE_ES_STATUS_CODES:
+                    return response
+                last_error = httpx.HTTPStatusError(
+                    "retryable Elasticsearch response",
+                    request=response.request,
+                    response=response,
+                )
+            except httpx.TransportError as error:
+                last_error = error
+            if attempt < self._max_retries:
+                await asyncio.sleep(
+                    self._retry_backoff_seconds
+                    * (RETRY_BACKOFF_EXPONENTIAL_BASE**attempt)
+                )
+        raise VectorIndexUnavailableError(
+            "Elasticsearch request exhausted bounded retries"
+        ) from last_error
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, object] | None,
+        content: bytes | None,
+        params: Mapping[str, str] | None,
+        headers: Mapping[str, str] | None,
+    ) -> httpx.Response:
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "headers": headers,
+            "timeout": self._timeout,
+        }
+        if json_body is not None:
+            kwargs["json"] = json_body
+        if content is not None:
+            kwargs["content"] = content
+        endpoint = f"{self._base_url}{path}"
+        if self._client is not None:
+            return await self._client.request(method, endpoint, **kwargs)
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            return await client.request(method, endpoint, **kwargs)
+
+    @staticmethod
+    def _format_datetime(value: datetime) -> str:
+        if value.tzinfo is None:
+            raise ValueError("Elasticsearch indexed_at must be timezone aware")
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")

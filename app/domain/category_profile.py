@@ -11,10 +11,17 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
+from app.shared.constants import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_EMBEDDING_MODEL,
+    INITIAL_EMBEDDING_GENERATION,
+)
+
 
 # Elasticsearch 中类别向量使用的模型契约。PostgreSQL 仅保存生成该向量时的元数据。
-CATEGORY_EMBEDDING_DIMENSION = 1024
-CATEGORY_EMBEDDING_MODEL = "qwen3.7-text-embedding"
+CATEGORY_EMBEDDING_DIMENSION = DEFAULT_EMBEDDING_DIMENSION
+CATEGORY_EMBEDDING_MODEL = DEFAULT_EMBEDDING_MODEL
+CATEGORY_VECTOR_ES_DOCUMENT_PREFIX = "category-vector"
 # 语义特征的重要度仅表示人工维护的相对重要性，不能为零或负数。
 MINIMUM_SEMANTIC_FEATURE_WEIGHT = Decimal("0")
 MAXIMUM_SEMANTIC_FEATURE_WEIGHT = Decimal("1")
@@ -35,6 +42,7 @@ class CategoryEmbeddingStatus(StrEnum):
     DIRTY = "DIRTY"
     READY = "READY"
     FAILED = "FAILED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
 class CategoryFeatureType(StrEnum):
@@ -262,6 +270,7 @@ class CategoryProfile(CategoryProfileData):
 
     id: UUID
     embedding_status: CategoryEmbeddingStatus
+    embedding_generation: int = Field(default=INITIAL_EMBEDDING_GENERATION, ge=1)
     created_at: datetime
     updated_at: datetime
 
@@ -270,9 +279,23 @@ class CategoryProfile(CategoryProfileData):
         """剥离持久化元数据，供整体覆盖和向量源文本生成复用。"""
         return CategoryProfileData.model_validate(
             self.model_dump(
-                exclude={"id", "embedding_status", "created_at", "updated_at"}
+                exclude={
+                    "id",
+                    "embedding_status",
+                    "embedding_generation",
+                    "created_at",
+                    "updated_at",
+                }
             )
         )
+
+
+def build_category_vector_es_document_id(
+    category_id: UUID,
+    vector_type: CategoryVectorType,
+) -> str:
+    """生成类别和向量类型稳定对应的 Elasticsearch 文档 ID。"""
+    return f"{CATEGORY_VECTOR_ES_DOCUMENT_PREFIX}:{category_id}:{vector_type.value}"
 
 
 class CategoryBoundaryData(BaseModel):

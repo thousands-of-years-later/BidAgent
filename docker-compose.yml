@@ -65,6 +65,37 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  elasticsearch:
+    # 本地开发环境采用单节点且关闭安全认证；生产环境必须另行启用 TLS、认证与节点发现配置。
+    build:
+      context: .
+      dockerfile: docker/elasticsearch/Dockerfile
+      args:
+        ELASTICSEARCH_IK_PLUGIN_SHA256: ${ELASTICSEARCH_IK_PLUGIN_SHA256:?Set ELASTICSEARCH_IK_PLUGIN_SHA256 in .env}
+    image: bid-agent-elasticsearch:8.17.7-ik
+    pull_policy: never
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: ${ELASTICSEARCH_JAVA_OPTS:?Set ELASTICSEARCH_JAVA_OPTS in .env before starting services}
+      # 健康检查命令在容器内执行，必须显式传入该超时配置。
+      ELASTICSEARCH_HEALTHCHECK_TIMEOUT_SECONDS: ${ELASTICSEARCH_HEALTHCHECK_TIMEOUT_SECONDS:?Set ELASTICSEARCH_HEALTHCHECK_TIMEOUT_SECONDS in .env before starting services}
+    ports:
+      - "${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS --max-time \"$${ELASTICSEARCH_HEALTHCHECK_TIMEOUT_SECONDS}\" \"http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=$${ELASTICSEARCH_HEALTHCHECK_TIMEOUT_SECONDS}s\" | grep -Eq '\"status\":\"(yellow|green)\"'",
+        ]
+      interval: ${ELASTICSEARCH_HEALTHCHECK_INTERVAL:?Set ELASTICSEARCH_HEALTHCHECK_INTERVAL in .env before starting services}
+      timeout: ${ELASTICSEARCH_HEALTHCHECK_TIMEOUT:?Set ELASTICSEARCH_HEALTHCHECK_TIMEOUT in .env before starting services}
+      retries: ${ELASTICSEARCH_HEALTHCHECK_RETRIES:?Set ELASTICSEARCH_HEALTHCHECK_RETRIES in .env before starting services}
+      start_period: ${ELASTICSEARCH_HEALTHCHECK_START_PERIOD:?Set ELASTICSEARCH_HEALTHCHECK_START_PERIOD in .env before starting services}
+    restart: unless-stopped
+
   mineru:
     image: ${MINERU_IMAGE:?Set MINERU_IMAGE in .env before starting services}
     pull_policy: never
@@ -98,3 +129,4 @@ volumes:
   postgres_data:
   minio_data:
   redis_data:
+  elasticsearch_data:

@@ -4,10 +4,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update as sql_update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import ValidationError
 
 from app.domain.category_profile import (
     BoundaryStatus,
@@ -31,7 +32,13 @@ from app.infrastructure.db.models.category_profile import (
     ProductCategoryFeatureModel,
     ProductCategoryModel,
 )
+from app.domain.vector_index import CategoryEmbeddingWorkItem
 from app.shared.exceptions import InvalidCategoryProfileError, PersistenceError
+from app.shared.constants import (
+    EMBEDDING_GENERATION_INCREMENT,
+    EMBEDDING_LEASE_OWNER_MAX_LENGTH,
+    INITIAL_EMBEDDING_GENERATION,
+)
 
 
 CATEGORY_LEVEL_INCREMENT = 1
@@ -60,7 +67,14 @@ class SqlAlchemyCategoryProfileRepository:
                 await self._validate_parent(data, category_id=category_id)
                 model = ProductCategoryModel(
                     id=category_id,
-                    embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                    embedding_status=(
+                        CategoryEmbeddingStatus.DIRTY.value
+                        if data.status is CategoryStatus.ACTIVE
+                        else CategoryEmbeddingStatus.NOT_APPLICABLE.value
+                    ),
+                    embedding_generation=INITIAL_EMBEDDING_GENERATION,
+                    embedding_lease_owner=None,
+                    embedding_lease_until=None,
                     created_at=timestamp,
                     updated_at=timestamp,
                     **self._category_values(data),
@@ -107,6 +121,9 @@ class SqlAlchemyCategoryProfileRepository:
                 for key, value in self._category_values(data).items():
                     setattr(model, key, value)
                 model.embedding_status = CategoryEmbeddingStatus.DIRTY.value
+                model.embedding_generation += EMBEDDING_GENERATION_INCREMENT
+                model.embedding_lease_owner = None
+                model.embedding_lease_until = None
                 model.updated_at = timestamp
 
                 # 类别画像仅保存最新特征；删除旧集合后写入完整新集合。
@@ -202,6 +219,9 @@ class SqlAlchemyCategoryProfileRepository:
         self,
         category_id: UUID,
         metadata: tuple[CategoryEmbeddingMetadata, ...],
+        *,
+        worker_id: str | None = None,
+        generation: int | None = None,
     ) -> CategoryProfile:
         """原子 upsert 六类 Elasticsearch 向量元数据，并只保留最新来源文本。"""
         validated_metadata = validate_complete_embedding_metadata_set(metadata)
@@ -215,6 +235,15 @@ class SqlAlchemyCategoryProfileRepository:
                 )
                 if model is None:
                     raise InvalidCategoryProfileError("Category does not exist")
+                self._require_embedding_claim(
+                    model,
+                    worker_id=worker_id,
+                    generation=generation,
+                )
+                if model.status != CategoryStatus.ACTIVE.value:
+                    raise InvalidCategoryProfileError(
+                        "Only active categories can complete vector synchronization"
+                    )
 
                 features = await self._load_features(category_id)
                 profile = self._to_profile(model, features)
@@ -251,13 +280,21 @@ class SqlAlchemyCategoryProfileRepository:
                     await self._session.execute(statement)
 
                 model.embedding_status = CategoryEmbeddingStatus.READY.value
+                model.embedding_lease_owner = None
+                model.embedding_lease_until = None
                 model.updated_at = timestamp
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category embedding metadata replacement failed") from error
         return self._to_profile(model, features)
 
-    async def mark_embedding_failed(self, category_id: UUID) -> None:
+    async def mark_embedding_failed(
+        self,
+        category_id: UUID,
+        *,
+        worker_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
         """记录当前类别写入 Elasticsearch 失败，避免该类别被外部向量检索使用。"""
         try:
             async with self._session.begin():
@@ -268,11 +305,201 @@ class SqlAlchemyCategoryProfileRepository:
                 )
                 if model is None:
                     raise InvalidCategoryProfileError("Category does not exist")
+                self._require_embedding_claim(
+                    model,
+                    worker_id=worker_id,
+                    generation=generation,
+                )
                 model.embedding_status = CategoryEmbeddingStatus.FAILED.value
+                model.embedding_lease_owner = None
+                model.embedding_lease_until = None
                 model.updated_at = self._now()
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category embedding failure save failed") from error
+
+    async def claim_next_embedding(
+        self,
+        worker_id: str,
+        lease_until: datetime,
+    ) -> CategoryEmbeddingWorkItem | None:
+        """隔离不符合领域契约的历史记录，再跳锁领取最早的有效 DIRTY 类别。"""
+        normalized_worker_id = self._validate_lease(worker_id, lease_until)
+        claim_time = self._now()
+        claimed_profile: CategoryProfile | None = None
+        try:
+            async with self._session.begin():
+                while claimed_profile is None:
+                    model = await self._session.scalar(
+                        select(ProductCategoryModel)
+                        .where(
+                            ProductCategoryModel.embedding_status
+                            == CategoryEmbeddingStatus.DIRTY.value,
+                            or_(
+                                ProductCategoryModel.embedding_lease_until.is_(None),
+                                ProductCategoryModel.embedding_lease_until < claim_time,
+                            ),
+                        )
+                        .order_by(
+                            ProductCategoryModel.updated_at,
+                            ProductCategoryModel.id,
+                        )
+                        .with_for_update(skip_locked=True)
+                        .limit(1)
+                    )
+                    if model is None:
+                        return None
+                    try:
+                        features = await self._load_features(model.id)
+                        claimed_profile = self._to_profile(model, features)
+                    except (ValidationError, ValueError):
+                        # 旧版本或人工 SQL 可能留下违反当前 ACTIVE 完整性契约的记录。
+                        # 该失败有确定性领域证据，因此隔离为 FAILED；后续通过正式
+                        # update 补齐数据时会递增 generation 并重新进入 DIRTY。
+                        model.embedding_status = CategoryEmbeddingStatus.FAILED.value
+                        model.embedding_lease_owner = None
+                        model.embedding_lease_until = None
+                        model.updated_at = claim_time
+                        await self._session.flush()
+                        continue
+                    model.embedding_lease_owner = normalized_worker_id
+                    model.embedding_lease_until = lease_until
+                    await self._session.flush()
+        except SQLAlchemyError as error:
+            raise PersistenceError("Category embedding claim failed") from error
+        return CategoryEmbeddingWorkItem(category=claimed_profile)
+
+    async def renew_embedding_lease(
+        self,
+        category_id: UUID,
+        worker_id: str,
+        generation: int,
+        lease_until: datetime,
+    ) -> bool:
+        normalized_worker_id = self._validate_lease(worker_id, lease_until)
+        try:
+            async with self._session.begin():
+                result = await self._session.execute(
+                    sql_update(ProductCategoryModel)
+                    .where(
+                        ProductCategoryModel.id == category_id,
+                        ProductCategoryModel.embedding_status
+                        == CategoryEmbeddingStatus.DIRTY.value,
+                        ProductCategoryModel.embedding_generation == generation,
+                        ProductCategoryModel.embedding_lease_owner
+                        == normalized_worker_id,
+                    )
+                    .values(embedding_lease_until=lease_until)
+                )
+        except SQLAlchemyError as error:
+            raise PersistenceError("Category embedding lease renewal failed") from error
+        return result.rowcount == 1
+
+    async def release_embedding_lease(
+        self,
+        category_id: UUID,
+        worker_id: str,
+        generation: int,
+    ) -> bool:
+        normalized_worker_id = self._validate_worker_id(worker_id)
+        try:
+            async with self._session.begin():
+                result = await self._session.execute(
+                    sql_update(ProductCategoryModel)
+                    .where(
+                        ProductCategoryModel.id == category_id,
+                        ProductCategoryModel.embedding_status
+                        == CategoryEmbeddingStatus.DIRTY.value,
+                        ProductCategoryModel.embedding_generation == generation,
+                        ProductCategoryModel.embedding_lease_owner
+                        == normalized_worker_id,
+                    )
+                    .values(
+                        embedding_lease_owner=None,
+                        embedding_lease_until=None,
+                    )
+                )
+        except SQLAlchemyError as error:
+            raise PersistenceError("Category embedding lease release failed") from error
+        return result.rowcount == 1
+
+    async def mark_embedding_not_applicable(
+        self,
+        category_id: UUID,
+        *,
+        worker_id: str,
+        generation: int,
+    ) -> CategoryProfile:
+        """完成非 ACTIVE 类别的 ES 去激活，并清除已失效的六类元数据。"""
+        timestamp = self._now()
+        try:
+            async with self._session.begin():
+                model = await self._session.scalar(
+                    select(ProductCategoryModel)
+                    .where(ProductCategoryModel.id == category_id)
+                    .with_for_update()
+                )
+                if model is None:
+                    raise InvalidCategoryProfileError("Category does not exist")
+                self._require_embedding_claim(
+                    model,
+                    worker_id=worker_id,
+                    generation=generation,
+                )
+                if model.status == CategoryStatus.ACTIVE.value:
+                    raise InvalidCategoryProfileError(
+                        "Active category cannot be marked as not applicable"
+                    )
+                await self._session.execute(
+                    delete(ProductCategoryEmbeddingModel).where(
+                        ProductCategoryEmbeddingModel.category_id == category_id
+                    )
+                )
+                model.embedding_status = CategoryEmbeddingStatus.NOT_APPLICABLE.value
+                model.embedding_lease_owner = None
+                model.embedding_lease_until = None
+                model.updated_at = timestamp
+                features = await self._load_features(category_id)
+                await self._session.flush()
+        except SQLAlchemyError as error:
+            raise PersistenceError(
+                "Category embedding deactivation save failed"
+            ) from error
+        return self._to_profile(model, features)
+
+    def _validate_lease(self, worker_id: str, lease_until: datetime) -> str:
+        normalized_worker_id = self._validate_worker_id(worker_id)
+        if lease_until.tzinfo is None or lease_until <= self._now():
+            raise ValueError("embedding lease deadline must be a future aware datetime")
+        return normalized_worker_id
+
+    @staticmethod
+    def _validate_worker_id(worker_id: str) -> str:
+        normalized = worker_id.strip()
+        if not normalized or len(normalized) > EMBEDDING_LEASE_OWNER_MAX_LENGTH:
+            raise ValueError("embedding worker id is invalid")
+        return normalized
+
+    @classmethod
+    def _require_embedding_claim(
+        cls,
+        model: ProductCategoryModel,
+        *,
+        worker_id: str | None,
+        generation: int | None,
+    ) -> None:
+        if worker_id is None and generation is None:
+            return
+        if worker_id is None or generation is None:
+            raise InvalidCategoryProfileError(
+                "Embedding writeback requires worker and generation together"
+            )
+        if (
+            model.embedding_status != CategoryEmbeddingStatus.DIRTY.value
+            or model.embedding_generation != generation
+            or model.embedding_lease_owner != cls._validate_worker_id(worker_id)
+        ):
+            raise InvalidCategoryProfileError("Embedding claim is stale or lost")
 
     async def _get_one(self, condition: object) -> CategoryProfile | None:
         try:
@@ -399,6 +626,7 @@ class SqlAlchemyCategoryProfileRepository:
             status=CategoryStatus(model.status),
             features=features,
             embedding_status=CategoryEmbeddingStatus(model.embedding_status),
+            embedding_generation=model.embedding_generation,
             created_at=model.created_at,
             updated_at=model.updated_at,
         )

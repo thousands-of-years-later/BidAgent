@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     ARRAY,
+    BigInteger,
     CHAR,
     CheckConstraint,
     DateTime,
@@ -31,7 +32,11 @@ from app.domain.category_profile import (
     CategoryVectorType,
 )
 from app.infrastructure.db.base import Base
-from app.shared.constants import SHA256_HEX_DIGEST_LENGTH
+from app.shared.constants import (
+    EMBEDDING_LEASE_OWNER_MAX_LENGTH,
+    INITIAL_EMBEDDING_GENERATION,
+    SHA256_HEX_DIGEST_LENGTH,
+)
 
 
 CATEGORY_NAME_MAX_LENGTH = 255
@@ -73,6 +78,18 @@ class ProductCategoryModel(Base):
             name="ck_product_categories_embedding_status",
         ),
         CheckConstraint(
+            "embedding_generation >= 1",
+            name="ck_product_categories_embedding_generation_positive",
+        ),
+        CheckConstraint(
+            "(embedding_lease_owner IS NULL) = (embedding_lease_until IS NULL)",
+            name="ck_product_categories_embedding_lease_pair",
+        ),
+        CheckConstraint(
+            "embedding_lease_owner IS NULL OR embedding_status = 'DIRTY'",
+            name="ck_product_categories_embedding_lease_dirty",
+        ),
+        CheckConstraint(
             "category_level >= 1",
             name="ck_product_categories_level_positive",
         ),
@@ -97,6 +114,12 @@ class ProductCategoryModel(Base):
         UniqueConstraint("name", name="uq_product_categories_name"),
         Index("ix_product_categories_parent", "parent_id"),
         Index("ix_product_categories_status_level", "status", "category_level"),
+        Index(
+            "ix_product_categories_embedding_claim",
+            "embedding_status",
+            "embedding_lease_until",
+            "updated_at",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
@@ -116,6 +139,17 @@ class ProductCategoryModel(Base):
     )
     embedding_status: Mapped[str] = mapped_column(
         String(CATEGORY_STATUS_MAX_LENGTH), nullable=False
+    )
+    embedding_generation: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=INITIAL_EMBEDDING_GENERATION,
+    )
+    embedding_lease_owner: Mapped[str | None] = mapped_column(
+        String(EMBEDDING_LEASE_OWNER_MAX_LENGTH), nullable=True
+    )
+    embedding_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
