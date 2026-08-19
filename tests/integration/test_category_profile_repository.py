@@ -18,6 +18,7 @@ from app.domain.category_profile import (
     CategoryFeatureType,
     CategoryProfileData,
     CategoryStatus,
+    CategoryVectorType,
     build_category_embedding_sources,
 )
 from app.infrastructure.db.models.category_profile import (
@@ -38,23 +39,23 @@ def _integration_tests_enabled() -> bool:
 def _features(prefix: str) -> tuple[CategoryFeature, ...]:
     return (
         CategoryFeature(
-            feature_type=CategoryFeatureType.PURPOSE,
+            feature_type=CategoryFeatureType.用途,
             feature_text=f"{prefix}用途",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.SCENARIO,
+            feature_type=CategoryFeatureType.适用场景,
             feature_text=f"{prefix}场景",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.TARGET_OBJECT,
+            feature_type=CategoryFeatureType.适用对象,
             feature_text=f"{prefix}对象",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.FUNCTION,
+            feature_type=CategoryFeatureType.功能,
             feature_text=f"{prefix}功能",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.TECHNOLOGY,
+            feature_type=CategoryFeatureType.核心技术,
             feature_text=f"{prefix}技术",
         ),
     )
@@ -74,7 +75,7 @@ def _profile(
         definition=f"{name}{definition_suffix}",
         keywords=(name,),
         search_boost_terms=(f"{name}增强词",),
-        status=CategoryStatus.ACTIVE,
+        status=CategoryStatus.DONE,
         features=_features(name),
     )
 
@@ -108,7 +109,7 @@ async def _exercise_repository() -> None:
                 _profile(child_name, level=2, parent_id=root_id)
             )
             child_id = child.id
-            assert child.embedding_status is CategoryEmbeddingStatus.DIRTY
+            assert child.embedding_status is CategoryEmbeddingStatus.NOT_DONE
             assert (await repository.get_by_name(child.name)).id == child.id
 
         async with session_factory() as session:
@@ -123,7 +124,7 @@ async def _exercise_repository() -> None:
                 ),
             )
             assert updated.definition.endswith("更新定义")
-            assert updated.embedding_status is CategoryEmbeddingStatus.DIRTY
+            assert updated.embedding_status is CategoryEmbeddingStatus.NOT_DONE
 
         async with session_factory() as session:
             repository = SqlAlchemyCategoryProfileRepository(session)
@@ -135,7 +136,7 @@ async def _exercise_repository() -> None:
                     shared_features=("共有特征",),
                     category_a_features=("根类别特征",),
                     category_b_features=("子类别特征",),
-                    status=BoundaryStatus.ACTIVE,
+                    status=BoundaryStatus.DONE,
                 )
             )
             boundary_id = boundary.id
@@ -164,14 +165,15 @@ async def _exercise_repository() -> None:
             repository = SqlAlchemyCategoryProfileRepository(session)
             failed = await repository.get_by_id(child_id)
             assert failed is not None
-            assert failed.embedding_status is CategoryEmbeddingStatus.FAILED
+            assert failed.embedding_status is CategoryEmbeddingStatus.NOT_DONE
+            assert failed.embedding_error_code is not None
 
         tampered_metadata = tuple(
             CategoryEmbeddingMetadata(
                 vector_type=item.vector_type,
                 source_text=(
                     f"{item.source_text}（篡改）"
-                    if item.vector_type.value == "IDENTITY"
+                    if item.vector_type is CategoryVectorType.综合画像
                     else item.source_text
                 ),
             )
@@ -185,7 +187,7 @@ async def _exercise_repository() -> None:
         async with session_factory() as session:
             repository = SqlAlchemyCategoryProfileRepository(session)
             ready = await repository.replace_embedding_metadata(child_id, metadata)
-            assert ready.embedding_status is CategoryEmbeddingStatus.READY
+            assert ready.embedding_status is CategoryEmbeddingStatus.DONE
             rows = (
                 await session.scalars(
                     select(ProductCategoryEmbeddingModel).where(

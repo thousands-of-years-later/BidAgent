@@ -10,9 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.category_profile import CategoryStatus
 from app.domain.product import (
-    PRODUCT_CATEGORY_LEVEL,
     PRODUCT_ERROR_CODE_MAX_LENGTH,
     SHA256_HEX_PATTERN,
     Product,
@@ -27,12 +25,19 @@ from app.domain.product import (
     build_product_semantic_es_document_id,
 )
 from app.domain.vector_index import ProductEmbeddingWorkItem
-from app.infrastructure.db.models.category_profile import ProductCategoryModel
+# ProductModel 使用复合外键引用类别表；仓储被独立加载时也必须先把目标表注册到同一 MetaData。
+from app.infrastructure.db.models.category_profile import ProductCategoryModel  # noqa: F401
 from app.infrastructure.db.models.ori_document import OriDocumentModel
 from app.infrastructure.db.models.product import (
     ProductModel,
     ProductSemanticTextModel,
     ProductSpecificationModel,
+)
+from app.domain.product_profile import ProductProfileStatus
+from app.infrastructure.db.models.product_profile import (
+    ProductProfileEmbeddingModel,
+    ProductProfileFeatureModel,
+    ProductProfileModel,
 )
 from app.shared.exceptions import (
     InvalidProductError,
@@ -80,21 +85,19 @@ class SqlAlchemyProductRepository:
                 if document_exists is None:
                     raise InvalidProductError("Product source document does not exist")
 
-                categories = await self._load_locked_categories(products)
-                self._validate_categories(products, categories)
-
                 for data in products:
                     statement = insert(ProductModel).values(
                         id=self._new_id(),
-                        category_id=data.category_id,
-                        category_level=PRODUCT_CATEGORY_LEVEL,
+                        # 当前流程只抽取产品事实，不推断所属类别。
+                        category_id=None,
+                        category_level=None,
                         document_id=data.document_id,
                         name=data.name,
                         model=data.model,
                         source_object_key=data.source_object_key,
                         source_hash=data.source_hash,
                         status=data.status.value,
-                        embedding_status=ProductEmbeddingStatus.DIRTY.value,
+                        embedding_status=ProductEmbeddingStatus.NOT_DONE.value,
                         created_at=timestamp,
                         updated_at=timestamp,
                     )
@@ -291,8 +294,8 @@ class SqlAlchemyProductRepository:
                     raise ProductPersistenceConflictError(
                         "Embedding source hash does not match current semantic text"
                     )
-                if semantic.embedding_status != ProductEmbeddingStatus.READY.value:
-                    semantic.embedding_status = ProductEmbeddingStatus.READY.value
+                if semantic.embedding_status != ProductEmbeddingStatus.DONE.value:
+                    semantic.embedding_status = ProductEmbeddingStatus.DONE.value
                     semantic.error_code = None
                     semantic.embedded_at = timestamp
                     semantic.updated_at = timestamp
@@ -338,13 +341,13 @@ class SqlAlchemyProductRepository:
                     worker_id=worker_id,
                     generation=generation,
                 )
-                semantic.embedding_status = ProductEmbeddingStatus.FAILED.value
+                semantic.embedding_status = ProductEmbeddingStatus.NOT_DONE.value
                 semantic.embedding_lease_owner = None
                 semantic.embedding_lease_until = None
                 semantic.error_code = normalized_code
                 semantic.embedded_at = None
                 semantic.updated_at = timestamp
-                product.embedding_status = ProductEmbeddingStatus.FAILED.value
+                product.embedding_status = ProductEmbeddingStatus.NOT_DONE.value
                 product.updated_at = timestamp
                 await self._session.flush()
         except SQLAlchemyError as error:
@@ -371,7 +374,8 @@ class SqlAlchemyProductRepository:
                             select(ProductSemanticTextModel)
                             .where(
                                 ProductSemanticTextModel.embedding_status
-                                == ProductEmbeddingStatus.DIRTY.value,
+                                == ProductEmbeddingStatus.NOT_DONE.value,
+                                ProductSemanticTextModel.error_code.is_(None),
                                 or_(
                                     ProductSemanticTextModel.embedding_lease_until.is_(
                                         None
@@ -432,7 +436,8 @@ class SqlAlchemyProductRepository:
                     .where(
                         ProductSemanticTextModel.id.in_(semantic_text_ids),
                         ProductSemanticTextModel.embedding_status
-                        == ProductEmbeddingStatus.DIRTY.value,
+                        == ProductEmbeddingStatus.NOT_DONE.value,
+                        ProductSemanticTextModel.error_code.is_(None),
                         ProductSemanticTextModel.embedding_lease_owner
                         == normalized_worker_id,
                     )
@@ -457,7 +462,8 @@ class SqlAlchemyProductRepository:
                     .where(
                         ProductSemanticTextModel.id.in_(semantic_text_ids),
                         ProductSemanticTextModel.embedding_status
-                        == ProductEmbeddingStatus.DIRTY.value,
+                        == ProductEmbeddingStatus.NOT_DONE.value,
+                        ProductSemanticTextModel.error_code.is_(None),
                         ProductSemanticTextModel.embedding_lease_owner
                         == normalized_worker_id,
                     )
@@ -498,7 +504,8 @@ class SqlAlchemyProductRepository:
                 "Embedding writeback requires worker and generation together"
             )
         if (
-            semantic.embedding_status != ProductEmbeddingStatus.DIRTY.value
+            semantic.embedding_status != ProductEmbeddingStatus.NOT_DONE.value
+            or semantic.error_code is not None
             or semantic.embedding_generation != generation
             or semantic.embedding_lease_owner != cls._validate_worker_id(worker_id)
         ):
@@ -548,7 +555,7 @@ class SqlAlchemyProductRepository:
                         product.id,
                         data.sequence_no,
                     ),
-                    embedding_status=ProductEmbeddingStatus.DIRTY.value,
+                    embedding_status=ProductEmbeddingStatus.NOT_DONE.value,
                     embedding_generation=INITIAL_EMBEDDING_GENERATION,
                     embedding_lease_owner=None,
                     embedding_lease_until=None,
@@ -575,7 +582,7 @@ class SqlAlchemyProductRepository:
                     model.updated_at = timestamp
                 if vector_input_changed or evidence_changed:
                     changed = True
-                    model.embedding_status = ProductEmbeddingStatus.DIRTY.value
+                    model.embedding_status = ProductEmbeddingStatus.NOT_DONE.value
                     model.embedding_generation += EMBEDDING_GENERATION_INCREMENT
                     model.embedding_lease_owner = None
                     model.embedding_lease_until = None
@@ -584,9 +591,67 @@ class SqlAlchemyProductRepository:
             persisted.append(model)
 
         if changed:
-            product.embedding_status = ProductEmbeddingStatus.DIRTY.value
+            product.embedding_status = ProductEmbeddingStatus.NOT_DONE.value
             product.updated_at = timestamp
+            await self._invalidate_product_profile_locked(product.id, timestamp)
         return persisted
+
+    async def _invalidate_product_profile_locked(
+        self,
+        product_id: UUID,
+        timestamp: datetime,
+    ) -> None:
+        """全文语义输入变化时，在同一事务使当前派生画像及元数据失效。"""
+        profile = await self._session.scalar(
+            select(ProductProfileModel)
+            .where(ProductProfileModel.product_id == product_id)
+            .with_for_update()
+        )
+        if profile is None:
+            self._session.add(
+                ProductProfileModel(
+                    id=self._new_id(),
+                    product_id=product_id,
+                    status=ProductProfileStatus.DIRTY.value,
+                    generation=INITIAL_EMBEDDING_GENERATION,
+                    source_fingerprint=None,
+                    comprehensive_text=None,
+                    extractor_model=None,
+                    rerank_model=None,
+                    prompt_version=None,
+                    lease_owner=None,
+                    lease_until=None,
+                    failure_stage=None,
+                    error_code=None,
+                    embedded_at=None,
+                    created_at=timestamp,
+                    updated_at=timestamp,
+                )
+            )
+            return
+        await self._session.execute(
+            delete(ProductProfileFeatureModel).where(
+                ProductProfileFeatureModel.profile_id == profile.id
+            )
+        )
+        await self._session.execute(
+            delete(ProductProfileEmbeddingModel).where(
+                ProductProfileEmbeddingModel.profile_id == profile.id
+            )
+        )
+        profile.status = ProductProfileStatus.DIRTY.value
+        profile.generation += EMBEDDING_GENERATION_INCREMENT
+        profile.source_fingerprint = None
+        profile.comprehensive_text = None
+        profile.extractor_model = None
+        profile.rerank_model = None
+        profile.prompt_version = None
+        profile.lease_owner = None
+        profile.lease_until = None
+        profile.failure_stage = None
+        profile.error_code = None
+        profile.embedded_at = None
+        profile.updated_at = timestamp
 
     async def _replace_specifications_locked(
         self,
@@ -649,34 +714,6 @@ class SqlAlchemyProductRepository:
             )
         return ordered
 
-    async def _load_locked_categories(
-        self,
-        products: tuple[ProductData, ...],
-    ) -> dict[UUID, ProductCategoryModel]:
-        category_ids = {item.category_id for item in products}
-        models = (
-            await self._session.scalars(
-                select(ProductCategoryModel)
-                .where(ProductCategoryModel.id.in_(category_ids))
-                .with_for_update()
-            )
-        ).all()
-        return {model.id: model for model in models}
-
-    @staticmethod
-    def _validate_categories(
-        products: tuple[ProductData, ...],
-        categories: dict[UUID, ProductCategoryModel],
-    ) -> None:
-        for data in products:
-            category = categories.get(data.category_id)
-            if category is None:
-                raise InvalidProductError("Product category does not exist")
-            if category.category_level != PRODUCT_CATEGORY_LEVEL:
-                raise InvalidProductError("Product category must be level 2")
-            if category.status != CategoryStatus.ACTIVE.value:
-                raise InvalidProductError("Product category must be active")
-
     async def _find_locked_identity(self, data: ProductData) -> ProductModel | None:
         condition = ProductModel.model.is_(None)
         if data.model is not None:
@@ -704,8 +741,8 @@ class SqlAlchemyProductRepository:
             model.status,
         )
         expected = (
-            data.category_id,
-            PRODUCT_CATEGORY_LEVEL,
+            None,
+            None,
             data.document_id,
             data.name,
             data.model,
@@ -759,12 +796,10 @@ class SqlAlchemyProductRepository:
         statuses: tuple[str, ...],
     ) -> ProductEmbeddingStatus:
         if statuses and all(
-            status == ProductEmbeddingStatus.READY.value for status in statuses
+            status == ProductEmbeddingStatus.DONE.value for status in statuses
         ):
-            return ProductEmbeddingStatus.READY
-        if any(status == ProductEmbeddingStatus.FAILED.value for status in statuses):
-            return ProductEmbeddingStatus.FAILED
-        return ProductEmbeddingStatus.DIRTY
+            return ProductEmbeddingStatus.DONE
+        return ProductEmbeddingStatus.NOT_DONE
 
     @staticmethod
     def _source_references_json(

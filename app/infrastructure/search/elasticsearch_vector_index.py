@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -14,8 +15,11 @@ from app.domain.category_profile import (
     CategoryVectorType,
     build_category_vector_es_document_id,
 )
+from app.domain.product import ProductSemanticText
+from app.domain.product_profile import ProductSemanticCandidate
 from app.domain.vector_index import (
     CategoryVectorDocument,
+    ProductProfileVectorDocument,
     ProductVectorDocument,
     VectorWriteResult,
 )
@@ -41,14 +45,24 @@ CATEGORY_VECTOR_INDEX_NAME = (
 PRODUCT_VECTOR_INDEX_NAME = (
     f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-v{VECTOR_INDEX_SCHEMA_VERSION}"
 )
+PRODUCT_PROFILE_VECTOR_INDEX_NAME = (
+    f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-profile-vectors-v{VECTOR_INDEX_SCHEMA_VERSION}"
+)
 CATEGORY_VECTOR_READ_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-category-vectors-read"
 CATEGORY_VECTOR_WRITE_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-category-vectors-write"
 PRODUCT_VECTOR_READ_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-read"
 PRODUCT_VECTOR_WRITE_ALIAS = f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-vectors-write"
+PRODUCT_PROFILE_VECTOR_READ_ALIAS = (
+    f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-profile-vectors-read"
+)
+PRODUCT_PROFILE_VECTOR_WRITE_ALIAS = (
+    f"{DEFAULT_VECTOR_INDEX_PREFIX}-product-profile-vectors-write"
+)
 LEXICAL_INDEX_ANALYZER = "ik_max_word"
 LEXICAL_SEARCH_ANALYZER = "ik_smart"
 VECTOR_INDEX_TYPE = "int8_hnsw"
 VECTOR_SIMILARITY = "cosine"
+KNN_CANDIDATE_MULTIPLIER = 10
 EXTERNAL_VERSION_TYPE = "external_gte"
 BULK_CONTENT_TYPE = "application/x-ndjson"
 RETRY_BACKOFF_EXPONENTIAL_BASE = 2
@@ -155,6 +169,36 @@ PRODUCT_INDEX_BODY: dict[str, object] = {
 }
 
 
+PRODUCT_PROFILE_INDEX_BODY: dict[str, object] = {
+    "mappings": {
+        "dynamic": "strict",
+        "properties": {
+            "document_id": {"type": "keyword"},
+            "product_id": {"type": "keyword"},
+            "category_id": {"type": "keyword"},
+            "source_document_id": {"type": "keyword"},
+            "product_name": _text_mapping(keyword_subfield=True),
+            "product_model": _text_mapping(keyword_subfield=True),
+            "product_status": {"type": "keyword"},
+            "vector_type": {"type": "keyword"},
+            "source_text": _text_mapping(),
+            "source_hash": {"type": "keyword"},
+            "has_content": {"type": "boolean"},
+            "model_name": {"type": "keyword"},
+            "dimension": {"type": "short"},
+            "generation": {"type": "long"},
+            "embedding": _embedding_mapping(),
+            "is_active": {"type": "boolean"},
+            "indexed_at": {"type": "date"},
+        },
+    },
+    "aliases": {
+        PRODUCT_PROFILE_VECTOR_READ_ALIAS: {},
+        PRODUCT_PROFILE_VECTOR_WRITE_ALIAS: {"is_write_index": True},
+    },
+}
+
+
 class ElasticsearchVectorIndex:
     """使用版本化索引和确定性外部版本写入全文及稠密向量文档。"""
 
@@ -194,6 +238,10 @@ class ElasticsearchVectorIndex:
         """只创建缺失索引；已有索引映射不兼容时拒绝静默修改。"""
         await self._ensure_index(CATEGORY_VECTOR_INDEX_NAME, CATEGORY_INDEX_BODY)
         await self._ensure_index(PRODUCT_VECTOR_INDEX_NAME, PRODUCT_INDEX_BODY)
+        await self._ensure_index(
+            PRODUCT_PROFILE_VECTOR_INDEX_NAME,
+            PRODUCT_PROFILE_INDEX_BODY,
+        )
 
     async def upsert_category_documents(
         self,
@@ -242,6 +290,183 @@ class ElasticsearchVectorIndex:
     ) -> tuple[VectorWriteResult, ...]:
         return await self._bulk_models(PRODUCT_VECTOR_WRITE_ALIAS, documents)
 
+    async def upsert_product_profile_documents(
+        self,
+        documents: tuple[ProductProfileVectorDocument, ...],
+    ) -> tuple[VectorWriteResult, ...]:
+        return await self._bulk_models(
+            PRODUCT_PROFILE_VECTOR_WRITE_ALIAS,
+            documents,
+        )
+
+    async def hybrid_retrieve(
+        self,
+        *,
+        product_id: UUID,
+        expected_documents: tuple[ProductSemanticText, ...],
+        bm25_query: str,
+        vector_query: str,
+        query_vector: tuple[float, ...],
+        top_k: int,
+        vector_min_similarity: float,
+    ) -> tuple[ProductSemanticCandidate, ...]:
+        """在原全文索引执行两路召回，并按 PG 当前 hash/generation 严格过滤。"""
+        normalized_bm25 = bm25_query.strip()
+        normalized_vector_query = vector_query.strip()
+        if not normalized_bm25 or not normalized_vector_query:
+            raise ValueError("product profile retrieval query must not be blank")
+        if not expected_documents or top_k <= 0:
+            raise ValueError("product profile retrieval snapshot and top_k are required")
+        if not -1 <= vector_min_similarity <= 1:
+            raise ValueError("product profile vector similarity threshold is invalid")
+        query_vector_values = tuple(float(value) for value in query_vector)
+        if len(query_vector_values) != DEFAULT_EMBEDDING_DIMENSION:
+            raise ValueError("product profile query vector dimension is invalid")
+        expected_by_id = {item.es_document_id: item for item in expected_documents}
+        if (
+            len(expected_by_id) != len(expected_documents)
+            or any(item.product_id != product_id for item in expected_documents)
+        ):
+            raise ValueError("product profile retrieval snapshot is inconsistent")
+        document_ids = list(expected_by_id)
+        filters: list[dict[str, object]] = [
+            {"term": {"product_id": str(product_id)}},
+            {"terms": {"document_id": document_ids}},
+        ]
+        bm25_body: dict[str, object] = {
+            "size": top_k,
+            "_source": [
+                "document_id",
+                "product_id",
+                "sequence_no",
+                "semantic_text",
+                "source_hash",
+                "generation",
+            ],
+            "query": {
+                "bool": {
+                    "filter": filters,
+                    "must": {"match": {"semantic_text": normalized_bm25}},
+                }
+            },
+        }
+        vector_body: dict[str, object] = {
+            "size": top_k,
+            "_source": bm25_body["_source"],
+            "knn": {
+                "field": "embedding",
+                "query_vector": list(query_vector_values),
+                "k": top_k,
+                "num_candidates": max(top_k, top_k * KNN_CANDIDATE_MULTIPLIER),
+                "similarity": vector_min_similarity,
+                "filter": {"bool": {"filter": filters}},
+            },
+        }
+        bm25_response = await self._request(
+            "POST",
+            f"/{PRODUCT_VECTOR_READ_ALIAS}/_search",
+            json_body=bm25_body,
+        )
+        vector_response = await self._request(
+            "POST",
+            f"/{PRODUCT_VECTOR_READ_ALIAS}/_search",
+            json_body=vector_body,
+        )
+        bm25_hits = self._parse_semantic_hits(
+            bm25_response,
+            expected_by_id,
+            product_id,
+            vector_channel=False,
+        )
+        vector_hits = self._parse_semantic_hits(
+            vector_response,
+            expected_by_id,
+            product_id,
+            vector_channel=True,
+        )
+        merged: dict[str, ProductSemanticCandidate] = {
+            item.document_id: item for item in bm25_hits
+        }
+        for item in vector_hits:
+            existing = merged.get(item.document_id)
+            if existing is None:
+                merged[item.document_id] = item
+            else:
+                merged[item.document_id] = existing.model_copy(
+                    update={"vector_similarity": item.vector_similarity}
+                )
+        return tuple(merged.values())
+
+    @staticmethod
+    def _parse_semantic_hits(
+        response: httpx.Response,
+        expected_by_id: Mapping[str, ProductSemanticText],
+        product_id: UUID,
+        *,
+        vector_channel: bool,
+    ) -> tuple[ProductSemanticCandidate, ...]:
+        if not response.is_success:
+            raise VectorIndexResponseError(
+                f"Elasticsearch product retrieval failed with status {response.status_code}"
+            )
+        try:
+            hits = response.json()["hits"]["hits"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch product retrieval response is invalid"
+            ) from error
+        if not isinstance(hits, list):
+            raise VectorIndexResponseError(
+                "Elasticsearch product retrieval hits are invalid"
+            )
+        parsed: list[ProductSemanticCandidate] = []
+        seen: set[str] = set()
+        for hit in hits:
+            try:
+                document_id = hit["_id"]
+                score = float(hit["_score"])
+                source = hit["_source"]
+                expected = expected_by_id.get(document_id)
+                valid = (
+                    expected is not None
+                    and document_id not in seen
+                    and source["document_id"] == document_id
+                    and source["product_id"] == str(product_id)
+                    and source["sequence_no"] == expected.sequence_no
+                    and source["source_hash"] == expected.source_hash
+                    and source["generation"] == expected.embedding_generation
+                )
+            except (KeyError, TypeError, ValueError):
+                valid = False
+                expected = None
+            if not valid or expected is None:
+                continue
+            seen.add(document_id)
+            if vector_channel:
+                similarity = max(-1.0, min(1.0, (2.0 * score) - 1.0))
+                parsed.append(
+                    ProductSemanticCandidate(
+                        document_id=document_id,
+                        sequence_no=expected.sequence_no,
+                        semantic_text=expected.semantic_text,
+                        source_hash=expected.source_hash,
+                        generation=expected.embedding_generation,
+                        vector_similarity=similarity,
+                    )
+                )
+            elif score > 0:
+                parsed.append(
+                    ProductSemanticCandidate(
+                        document_id=document_id,
+                        sequence_no=expected.sequence_no,
+                        semantic_text=expected.semantic_text,
+                        source_hash=expected.source_hash,
+                        generation=expected.embedding_generation,
+                        bm25_score=score,
+                    )
+                )
+        return tuple(parsed)
+
     async def _ensure_index(
         self,
         index_name: str,
@@ -288,7 +513,10 @@ class ElasticsearchVectorIndex:
     async def _bulk_models(
         self,
         write_alias: str,
-        documents: tuple[CategoryVectorDocument | ProductVectorDocument, ...],
+        documents: tuple[
+            CategoryVectorDocument | ProductVectorDocument | ProductProfileVectorDocument,
+            ...,
+        ],
     ) -> tuple[VectorWriteResult, ...]:
         indexed_at = self._format_datetime(self._now())
         actions = tuple(

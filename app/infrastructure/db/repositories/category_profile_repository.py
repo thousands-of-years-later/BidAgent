@@ -16,7 +16,6 @@ from app.domain.category_profile import (
     CategoryBoundaryData,
     CategoryEmbeddingMetadata,
     CategoryEmbeddingStatus,
-    CategoryExamples,
     CategoryFeature,
     CategoryFeatureType,
     CategoryProfile,
@@ -42,6 +41,7 @@ from app.shared.constants import (
 
 
 CATEGORY_LEVEL_INCREMENT = 1
+CATEGORY_EMBEDDING_PERMANENT_FAILURE_ERROR_CODE = "CATEGORY_EMBEDDING_PERMANENT_FAILURE"
 
 
 class SqlAlchemyCategoryProfileRepository:
@@ -68,10 +68,11 @@ class SqlAlchemyCategoryProfileRepository:
                 model = ProductCategoryModel(
                     id=category_id,
                     embedding_status=(
-                        CategoryEmbeddingStatus.DIRTY.value
-                        if data.status is CategoryStatus.ACTIVE
-                        else CategoryEmbeddingStatus.NOT_APPLICABLE.value
+                        CategoryEmbeddingStatus.NOT_DONE.value
+                        if data.status is CategoryStatus.DONE
+                        else CategoryEmbeddingStatus.DONE.value
                     ),
+                    embedding_error_code=None,
                     embedding_generation=INITIAL_EMBEDDING_GENERATION,
                     embedding_lease_owner=None,
                     embedding_lease_until=None,
@@ -120,7 +121,8 @@ class SqlAlchemyCategoryProfileRepository:
                 await self._validate_parent(data, category_id=category_id)
                 for key, value in self._category_values(data).items():
                     setattr(model, key, value)
-                model.embedding_status = CategoryEmbeddingStatus.DIRTY.value
+                model.embedding_status = CategoryEmbeddingStatus.NOT_DONE.value
+                model.embedding_error_code = None
                 model.embedding_generation += EMBEDDING_GENERATION_INCREMENT
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
@@ -240,9 +242,9 @@ class SqlAlchemyCategoryProfileRepository:
                     worker_id=worker_id,
                     generation=generation,
                 )
-                if model.status != CategoryStatus.ACTIVE.value:
+                if model.status != CategoryStatus.DONE.value:
                     raise InvalidCategoryProfileError(
-                        "Only active categories can complete vector synchronization"
+                        "Only done categories can complete vector synchronization"
                     )
 
                 features = await self._load_features(category_id)
@@ -279,7 +281,8 @@ class SqlAlchemyCategoryProfileRepository:
                     )
                     await self._session.execute(statement)
 
-                model.embedding_status = CategoryEmbeddingStatus.READY.value
+                model.embedding_status = CategoryEmbeddingStatus.DONE.value
+                model.embedding_error_code = None
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
                 model.updated_at = timestamp
@@ -310,7 +313,10 @@ class SqlAlchemyCategoryProfileRepository:
                     worker_id=worker_id,
                     generation=generation,
                 )
-                model.embedding_status = CategoryEmbeddingStatus.FAILED.value
+                model.embedding_status = CategoryEmbeddingStatus.NOT_DONE.value
+                model.embedding_error_code = (
+                    CATEGORY_EMBEDDING_PERMANENT_FAILURE_ERROR_CODE
+                )
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
                 model.updated_at = self._now()
@@ -323,7 +329,7 @@ class SqlAlchemyCategoryProfileRepository:
         worker_id: str,
         lease_until: datetime,
     ) -> CategoryEmbeddingWorkItem | None:
-        """隔离不符合领域契约的历史记录，再跳锁领取最早的有效 DIRTY 类别。"""
+        """隔离不符合领域契约的记录，再跳锁领取最早的无错误未完成类别。"""
         normalized_worker_id = self._validate_lease(worker_id, lease_until)
         claim_time = self._now()
         claimed_profile: CategoryProfile | None = None
@@ -334,7 +340,8 @@ class SqlAlchemyCategoryProfileRepository:
                         select(ProductCategoryModel)
                         .where(
                             ProductCategoryModel.embedding_status
-                            == CategoryEmbeddingStatus.DIRTY.value,
+                            == CategoryEmbeddingStatus.NOT_DONE.value,
+                            ProductCategoryModel.embedding_error_code.is_(None),
                             or_(
                                 ProductCategoryModel.embedding_lease_until.is_(None),
                                 ProductCategoryModel.embedding_lease_until < claim_time,
@@ -353,10 +360,13 @@ class SqlAlchemyCategoryProfileRepository:
                         features = await self._load_features(model.id)
                         claimed_profile = self._to_profile(model, features)
                     except (ValidationError, ValueError):
-                        # 旧版本或人工 SQL 可能留下违反当前 ACTIVE 完整性契约的记录。
-                        # 该失败有确定性领域证据，因此隔离为 FAILED；后续通过正式
-                        # update 补齐数据时会递增 generation 并重新进入 DIRTY。
-                        model.embedding_status = CategoryEmbeddingStatus.FAILED.value
+                        # 旧版本或人工 SQL 可能留下违反当前 DONE 完整性契约的记录。
+                        # 两值状态无法单独表达失败，因此错误码负责永久隔离；正式
+                        # update 补齐数据时会递增 generation 并清空错误码后重新领取。
+                        model.embedding_status = CategoryEmbeddingStatus.NOT_DONE.value
+                        model.embedding_error_code = (
+                            CATEGORY_EMBEDDING_PERMANENT_FAILURE_ERROR_CODE
+                        )
                         model.embedding_lease_owner = None
                         model.embedding_lease_until = None
                         model.updated_at = claim_time
@@ -384,7 +394,8 @@ class SqlAlchemyCategoryProfileRepository:
                     .where(
                         ProductCategoryModel.id == category_id,
                         ProductCategoryModel.embedding_status
-                        == CategoryEmbeddingStatus.DIRTY.value,
+                        == CategoryEmbeddingStatus.NOT_DONE.value,
+                        ProductCategoryModel.embedding_error_code.is_(None),
                         ProductCategoryModel.embedding_generation == generation,
                         ProductCategoryModel.embedding_lease_owner
                         == normalized_worker_id,
@@ -409,7 +420,8 @@ class SqlAlchemyCategoryProfileRepository:
                     .where(
                         ProductCategoryModel.id == category_id,
                         ProductCategoryModel.embedding_status
-                        == CategoryEmbeddingStatus.DIRTY.value,
+                        == CategoryEmbeddingStatus.NOT_DONE.value,
+                        ProductCategoryModel.embedding_error_code.is_(None),
                         ProductCategoryModel.embedding_generation == generation,
                         ProductCategoryModel.embedding_lease_owner
                         == normalized_worker_id,
@@ -430,7 +442,7 @@ class SqlAlchemyCategoryProfileRepository:
         worker_id: str,
         generation: int,
     ) -> CategoryProfile:
-        """完成非 ACTIVE 类别的 ES 去激活，并清除已失效的六类元数据。"""
+        """完成 NOT_DONE 类别的 ES 去激活，并清除已失效的六类元数据。"""
         timestamp = self._now()
         try:
             async with self._session.begin():
@@ -446,16 +458,17 @@ class SqlAlchemyCategoryProfileRepository:
                     worker_id=worker_id,
                     generation=generation,
                 )
-                if model.status == CategoryStatus.ACTIVE.value:
+                if model.status == CategoryStatus.DONE.value:
                     raise InvalidCategoryProfileError(
-                        "Active category cannot be marked as not applicable"
+                        "Done category cannot be marked as not applicable"
                     )
                 await self._session.execute(
                     delete(ProductCategoryEmbeddingModel).where(
                         ProductCategoryEmbeddingModel.category_id == category_id
                     )
                 )
-                model.embedding_status = CategoryEmbeddingStatus.NOT_APPLICABLE.value
+                model.embedding_status = CategoryEmbeddingStatus.DONE.value
+                model.embedding_error_code = None
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
                 model.updated_at = timestamp
@@ -495,7 +508,8 @@ class SqlAlchemyCategoryProfileRepository:
                 "Embedding writeback requires worker and generation together"
             )
         if (
-            model.embedding_status != CategoryEmbeddingStatus.DIRTY.value
+            model.embedding_status != CategoryEmbeddingStatus.NOT_DONE.value
+            or model.embedding_error_code is not None
             or model.embedding_generation != generation
             or model.embedding_lease_owner != cls._validate_worker_id(worker_id)
         ):
@@ -557,7 +571,6 @@ class SqlAlchemyCategoryProfileRepository:
                 feature_type=CategoryFeatureType(model.feature_type),
                 feature_text=model.feature_text,
                 description=model.description,
-                weight=model.weight,
             )
             for model in models
         )
@@ -576,7 +589,6 @@ class SqlAlchemyCategoryProfileRepository:
                 feature_type=feature.feature_type.value,
                 feature_text=feature.feature_text,
                 description=feature.description,
-                weight=feature.weight,
                 created_at=timestamp,
                 updated_at=timestamp,
             )
@@ -593,7 +605,6 @@ class SqlAlchemyCategoryProfileRepository:
             "definition": data.definition,
             "keywords": list(data.keywords),
             "search_boost_terms": list(data.search_boost_terms),
-            "examples": data.examples.model_dump(mode="json"),
             "status": data.status.value,
         }
 
@@ -622,10 +633,10 @@ class SqlAlchemyCategoryProfileRepository:
             definition=model.definition,
             keywords=tuple(model.keywords),
             search_boost_terms=tuple(model.search_boost_terms),
-            examples=CategoryExamples.model_validate(model.examples),
             status=CategoryStatus(model.status),
             features=features,
             embedding_status=CategoryEmbeddingStatus(model.embedding_status),
+            embedding_error_code=model.embedding_error_code,
             embedding_generation=model.embedding_generation,
             created_at=model.created_at,
             updated_at=model.updated_at,

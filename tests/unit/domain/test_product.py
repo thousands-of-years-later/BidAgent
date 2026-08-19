@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -9,12 +10,15 @@ from pydantic import ValidationError
 from app.domain.product import (
     PRODUCT_NAME_MAX_LENGTH,
     PRODUCT_SOURCE_OBJECT_KEY_MAX_LENGTH,
+    Product,
     ProductData,
+    ProductEmbeddingStatus,
     ProductFactStatus,
     ProductKnowledgeData,
     ProductSemanticTextData,
     ProductSourceReference,
     ProductSpecificationData,
+    ProductStatus,
 )
 
 
@@ -33,7 +37,6 @@ def _source_reference(block_id: str = "block-37") -> ProductSourceReference:
 
 def test_product_accepts_single_product_without_model_and_normalizes_text() -> None:
     data = ProductData(
-        category_id=uuid4(),
         document_id=uuid4(),
         name="  心电图机  ",
         model=None,
@@ -44,7 +47,38 @@ def test_product_accepts_single_product_without_model_and_normalizes_text() -> N
     assert data.name == "心电图机"
     assert data.model is None
     assert data.source_object_key == "product-scope/document/document_ir-v2.0.json"
-    assert data.category_level == 2
+    assert "category_id" not in data.model_dump()
+    assert "category_level" not in data.model_dump()
+
+
+def test_persisted_product_accepts_only_a_complete_unclassified_category_pair() -> None:
+    now = datetime(2026, 8, 11, tzinfo=UTC)
+    payload: dict[str, object] = {
+        "id": uuid4(),
+        "category_id": None,
+        "category_level": None,
+        "document_id": uuid4(),
+        "name": "心电图机",
+        "model": None,
+        "source_object_key": "product-scope/document/document_ir-v2.0.json",
+        "source_hash": SHA256_ZERO,
+        "embedding_status": ProductEmbeddingStatus.NOT_DONE,
+        "status": ProductStatus.NOT_DONE,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+    product = Product.model_validate(payload)
+
+    assert product.category_id is None
+    assert product.category_level is None
+
+    for partial in (
+        {**payload, "category_id": uuid4()},
+        {**payload, "category_level": 1},
+    ):
+        with pytest.raises(ValidationError):
+            Product.model_validate(partial)
 
 
 @pytest.mark.parametrize(
@@ -59,7 +93,6 @@ def test_product_accepts_single_product_without_model_and_normalizes_text() -> N
 )
 def test_product_rejects_invalid_identity_or_source(field: str, value: str) -> None:
     payload: dict[str, object] = {
-        "category_id": uuid4(),
         "document_id": uuid4(),
         "name": "心电图机",
         "model": None,

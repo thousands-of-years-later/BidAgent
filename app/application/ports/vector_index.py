@@ -5,6 +5,7 @@ from typing import Protocol, runtime_checkable
 from app.domain.category_profile import CategoryProfile
 from app.domain.vector_index import (
     CategoryVectorDocument,
+    ProductProfileVectorDocument,
     ProductVectorDocument,
     VectorWriteResult,
 )
@@ -29,4 +30,9 @@ class VectorIndex(Protocol):
     async def upsert_product_documents(
         self,
         documents: tuple[ProductVectorDocument, ...],
+    ) -> tuple[VectorWriteResult, ...]: ...
+
+    async def upsert_product_profile_documents(
+        self,
+        documents: tuple[ProductProfileVectorDocument, ...],
     ) -> tuple[VectorWriteResult, ...]: ...

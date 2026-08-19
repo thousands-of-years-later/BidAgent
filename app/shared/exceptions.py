@@ -45,6 +45,10 @@ class ProductPersistenceConflictError(Exception):
     """相同文档产品或 Elasticsearch 写回与当前数据库快照冲突。"""
 
 
+class ProductProfilePersistenceConflictError(Exception):
+    """画像任务租约、全文快照或 generation 已过期。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
 

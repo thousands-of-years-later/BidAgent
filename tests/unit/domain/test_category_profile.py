@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from decimal import Decimal
 from uuid import UUID
 
 import pytest
@@ -10,11 +9,8 @@ from app.domain.category_profile import (
     CATEGORY_EMBEDDING_DIMENSION,
     CATEGORY_EMBEDDING_MODEL,
     BoundaryStatus,
-    CategoryBorderlineExample,
     CategoryBoundaryData,
     CategoryEmbeddingMetadata,
-    CategoryExample,
-    CategoryExamples,
     CategoryFeature,
     CategoryFeatureType,
     CategoryProfileData,
@@ -28,28 +24,27 @@ from app.domain.category_profile import (
 def _active_features() -> tuple[CategoryFeature, ...]:
     return (
         CategoryFeature(
-            feature_type=CategoryFeatureType.PURPOSE,
+            feature_type=CategoryFeatureType.用途,
             feature_text="持续心电监测",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.PURPOSE,
+            feature_type=CategoryFeatureType.用途,
             feature_text="心率监测",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.SCENARIO,
+            feature_type=CategoryFeatureType.适用场景,
             feature_text="ICU",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.TARGET_OBJECT,
+            feature_type=CategoryFeatureType.适用对象,
             feature_text="患者",
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.FUNCTION,
+            feature_type=CategoryFeatureType.功能,
             feature_text="ECG 信号采集",
-            weight=Decimal("0.8"),
         ),
         CategoryFeature(
-            feature_type=CategoryFeatureType.TECHNOLOGY,
+            feature_type=CategoryFeatureType.核心技术,
             feature_text="12 导联 ECG",
         ),
     )
@@ -62,22 +57,7 @@ def _profile_data() -> CategoryProfileData:
         definition=" 用于连续采集和分析患者心电信号的设备。 ",
         keywords=(" ECG ", "ecg", "心电"),
         search_boost_terms=(" 连续监护 ",),
-        examples=CategoryExamples(
-            positive=(
-                CategoryExample(
-                    product_model="ABC-100",
-                    reason="支持连续 ECG 监测",
-                ),
-            ),
-            borderline=(
-                CategoryBorderlineExample(
-                    product_model="MONITOR-X",
-                    candidate_category_name="多参数监护仪",
-                    reason="同时支持多种生命体征",
-                ),
-            ),
-        ),
-        status=CategoryStatus.ACTIVE,
+        status=CategoryStatus.DONE,
         features=_active_features(),
     )
 
@@ -87,7 +67,6 @@ def test_profile_only_accepts_latest_manual_category_fields() -> None:
 
     assert profile.name == "心电监护设备"
     assert profile.keywords == ("ecg", "心电")
-    assert profile.examples.borderline[0].candidate_category_name == "多参数监护仪"
 
     with pytest.raises(ValidationError):
         CategoryProfileData.model_validate(
@@ -101,39 +80,76 @@ def test_profile_only_accepts_latest_manual_category_fields() -> None:
             }
         )
 
+
+def test_profile_rejects_removed_examples_field() -> None:
+    """旧调用方提交 examples 时必须得到明确校验错误，避免数据被静默丢弃。"""
+    with pytest.raises(ValidationError, match="examples"):
+        CategoryProfileData.model_validate(
+            {
+                **_profile_data().model_dump(mode="python"),
+                "examples": {"positive": []},
+            }
+        )
+
     incomplete_features = tuple(
         feature
         for feature in _active_features()
-        if feature.feature_type is not CategoryFeatureType.TECHNOLOGY
+        if feature.feature_type is not CategoryFeatureType.核心技术
     )
-    with pytest.raises(ValidationError, match="TECHNOLOGY"):
+    with pytest.raises(ValidationError, match="核心技术"):
         CategoryProfileData(
             name="缺少技术特征",
             category_level=1,
             definition="定义",
-            status=CategoryStatus.ACTIVE,
+            status=CategoryStatus.DONE,
             features=incomplete_features,
         )
 
 
-@pytest.mark.parametrize("weight", (Decimal("0.001"), Decimal("1")))
-def test_semantic_feature_accepts_optional_importance_weight(weight: Decimal) -> None:
-    feature = CategoryFeature(
-        feature_type=CategoryFeatureType.FUNCTION,
-        feature_text="测试特征",
-        weight=weight,
+def test_category_profile_type_contract_is_fully_chinese() -> None:
+    """画像类型的代码标识和值都必须使用统一中文，不接受旧英文业务值。"""
+    assert tuple(CategoryFeatureType) == (
+        CategoryFeatureType.用途,
+        CategoryFeatureType.适用场景,
+        CategoryFeatureType.适用对象,
+        CategoryFeatureType.功能,
+        CategoryFeatureType.核心技术,
+    )
+    assert tuple(item.value for item in CategoryFeatureType) == (
+        "用途",
+        "适用场景",
+        "适用对象",
+        "功能",
+        "核心技术",
+    )
+    assert tuple(CategoryVectorType) == (
+        CategoryVectorType.用途,
+        CategoryVectorType.适用场景,
+        CategoryVectorType.适用对象,
+        CategoryVectorType.功能,
+        CategoryVectorType.核心技术,
+        CategoryVectorType.综合画像,
+    )
+    assert tuple(item.value for item in CategoryVectorType) == (
+        "用途",
+        "适用场景",
+        "适用对象",
+        "功能",
+        "核心技术",
+        "综合画像",
     )
 
-    assert feature.weight == weight
+    with pytest.raises(ValidationError):
+        CategoryFeature(feature_type="PURPOSE", feature_text="旧值不再合法")
 
 
-@pytest.mark.parametrize("weight", (Decimal("0"), Decimal("-0.001"), Decimal("1.001")))
-def test_semantic_feature_rejects_invalid_importance_weight(weight: Decimal) -> None:
+def test_feature_rejects_removed_weight_field() -> None:
+    """旧调用方传入权重时必须获得校验错误，不能被静默忽略。"""
     with pytest.raises(ValidationError):
         CategoryFeature(
-            feature_type=CategoryFeatureType.FUNCTION,
+            feature_type=CategoryFeatureType.功能,
             feature_text="测试特征",
-            weight=weight,
+            weight="0.8",
         )
 
 
@@ -148,11 +164,11 @@ def test_feature_rejects_rule_types_and_normalized_duplicates() -> None:
             definition="定义",
             features=(
                 CategoryFeature(
-                    feature_type=CategoryFeatureType.PURPOSE,
+                    feature_type=CategoryFeatureType.用途,
                     feature_text=" ECG   监测 ",
                 ),
                 CategoryFeature(
-                    feature_type=CategoryFeatureType.PURPOSE,
+                    feature_type=CategoryFeatureType.用途,
                     feature_text="ecg 监测",
                 ),
             ),
@@ -165,13 +181,16 @@ def test_embedding_sources_are_deterministic_without_removed_identity_fields() -
     sources = build_category_embedding_sources(profile)
 
     assert set(sources) == set(CategoryVectorType)
-    assert "心电监护设备" in sources[CategoryVectorType.IDENTITY]
-    assert "持续心电监护" not in sources[CategoryVectorType.IDENTITY]
-    assert sources[CategoryVectorType.PURPOSE].index("心率监测") < sources[
-        CategoryVectorType.PURPOSE
+    assert sources[CategoryVectorType.用途].index("心率监测") < sources[
+        CategoryVectorType.用途
     ].index("持续心电监测")
-    assert "患者" not in sources[CategoryVectorType.PURPOSE]
-    assert "患者" in sources[CategoryVectorType.FULL_PROFILE]
+    assert sources[CategoryVectorType.用途].startswith("用途：")
+    assert sources[CategoryVectorType.适用场景] == "适用场景：ICU"
+    assert sources[CategoryVectorType.适用对象] == "适用对象：患者"
+    assert sources[CategoryVectorType.功能] == "功能：ECG 信号采集"
+    assert sources[CategoryVectorType.核心技术] == "核心技术：12 导联 ECG"
+    assert "心电监护设备" in sources[CategoryVectorType.综合画像]
+    assert "患者" in sources[CategoryVectorType.综合画像]
     assert sources == build_category_embedding_sources(profile)
 
 
@@ -185,7 +204,7 @@ def test_boundary_pair_is_canonical_and_has_no_decision_rule_fields() -> None:
         key_difference="监护与诊断",
         category_a_features=("持续监护",),
         category_b_features=("静态诊断",),
-        status=BoundaryStatus.ACTIVE,
+        status=BoundaryStatus.DONE,
     )
 
     assert boundary.category_a_id == low_id
@@ -228,7 +247,7 @@ def test_embedding_metadata_has_no_postgresql_vector_payload() -> None:
     with pytest.raises(ValidationError):
         CategoryEmbeddingMetadata.model_validate(
             {
-                "vector_type": CategoryVectorType.IDENTITY,
+                "vector_type": CategoryVectorType.综合画像,
                 "source_text": "不应保存向量",
                 "embedding": [0.0],
                 "profile_version": 1,
@@ -238,7 +257,7 @@ def test_embedding_metadata_has_no_postgresql_vector_payload() -> None:
 
     with pytest.raises(ValidationError, match="1024"):
         CategoryEmbeddingMetadata(
-            vector_type=CategoryVectorType.IDENTITY,
+            vector_type=CategoryVectorType.综合画像,
             source_text="维度不匹配",
             dimension=CATEGORY_EMBEDDING_DIMENSION - 1,
         )

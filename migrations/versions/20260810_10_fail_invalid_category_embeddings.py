@@ -34,10 +34,11 @@ def upgrade() -> None:
                   SELECT 1
                   FROM (
                       VALUES
-                          ('PURPOSE'),
-                          ('SCENARIO'),
-                          ('FUNCTION'),
-                          ('TECHNOLOGY')
+                          ('用途'),
+                          ('适用场景'),
+                          ('适用对象'),
+                          ('功能'),
+                          ('核心技术')
                   ) AS required_features(feature_type)
                   WHERE NOT EXISTS (
                       SELECT 1

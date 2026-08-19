@@ -81,8 +81,8 @@
 
 - CategoryStatus：DRAFT、ACTIVE、INACTIVE。
 - CategoryEmbeddingStatus：DIRTY、READY、FAILED。
-- CategoryFeatureType：PURPOSE、SCENARIO、TARGET_OBJECT、FUNCTION、TECHNOLOGY。
-- CategoryVectorType：IDENTITY、PURPOSE、FUNCTION、TECHNOLOGY、SCENARIO、FULL_PROFILE。
+- CategoryFeatureType：用途、适用场景、适用对象、功能、核心技术。
+- CategoryVectorType：用途、适用场景、适用对象、功能、核心技术、综合画像。
 - BoundaryStatus：DRAFT、ACTIVE、INACTIVE。
 - 类别文本统一执行 NFKC 与空白折叠；比较和数组去重使用大小写无关键。
 
@@ -173,7 +173,7 @@
 - 类别画像由人工在客户交付前预置。
 - PostgreSQL 四张类别表只保存当前最新内容，不保存画像版本、特征版本或历史向量。
 - 更新类别使用完整画像替换；成功写入主体与特征后 embedding_status 变为 DIRTY。
-- ACTIVE 类别必须有非空定义，并至少具备 PURPOSE、SCENARIO、FUNCTION、TECHNOLOGY 四类特征；TARGET_OBJECT 可选。
+- ACTIVE 类别必须有非空定义，并具备用途、适用场景、适用对象、功能、核心技术全部五类特征。
 - 当前已实现领域契约、PostgreSQL 模型、迁移和仓储，尚未提供类别管理 HTTP API。
 
 ### 7.2 类别边界
@@ -185,12 +185,11 @@
 
 ### 7.3 Elasticsearch 向量一致性
 
-- 每个类别固定维护 IDENTITY、PURPOSE、FUNCTION、TECHNOLOGY、SCENARIO、FULL_PROFILE 六类向量。
+- 每个类别固定维护用途、适用场景、适用对象、功能、核心技术、综合画像六类向量。
 - 向量模型固定为 qwen3.7-text-embedding，维度固定为 1024。
-- IDENTITY 来源为类别名称与定义。
-- PURPOSE、FUNCTION、TECHNOLOGY、SCENARIO 分别来源于对应语义特征。
-- FULL_PROFILE 汇总身份、四类必需特征和可选 TARGET_OBJECT。
-- keywords、search_boost_terms、examples 和类别边界不进入 embedding 源文本。
+- 用途、适用场景、适用对象、功能、核心技术分别来源于对应的人工语义特征。
+- 综合画像汇总类别名称、定义和全部五类必需特征。
+- keywords、search_boost_terms 和类别边界不进入 embedding 源文本。
 - 特征按归一化文本稳定排序，源文本使用 SHA-256 生成 source_hash。
 - Elasticsearch 写入六类向量成功后，replace_embedding_metadata 锁定类别，校验六类元数据与当前画像一致，再在同一事务内 upsert 元数据并把类别设置为 READY。
 - 任一校验或数据库写入失败时事务回滚；外部向量生成失败调用 mark_embedding_failed，把类别设置为 FAILED。
@@ -268,7 +267,7 @@
 
 用途：保存人工维护的类别当前主体。
 
-关键字段：id、name、parent_id、category_level、definition、keywords、search_boost_terms、examples、status、embedding_status、时间戳。
+关键字段：id、name、parent_id、category_level、definition、keywords、search_boost_terms、status、embedding_status、时间戳。
 
 约束与关系：
 
@@ -276,19 +275,17 @@
 - parent_id 自关联且不得等于自身，删除策略 RESTRICT。
 - category_level 大于等于 1。
 - ACTIVE 类别定义不能为空。
-- examples 必须是 JSON 对象。
 
 ### 8.7 product_category_features
 
 用途：保存类别当前语义特征。
 
-关键字段：category_id、feature_type、feature_text、description、weight、时间戳。
+关键字段：category_id、feature_type、feature_text、description、时间戳。
 
 约束与关系：
 
 - category_id 外键指向 product_categories，删除策略 CASCADE。
 - category_id、feature_type、feature_text 唯一。
-- weight 为空或位于 (0, 1]。
 - 领域层进一步拒绝 NFKC、空白和大小写归一后等价的重复特征。
 
 ### 8.8 product_category_boundaries
@@ -352,59 +349,6 @@
 7. 人工审核使用版本号防止并发覆盖。
 8. 错误记录只保存异常类型；上游响应和原文不进入 error_code 或日志。
 
-## 11. HTTP 与 OpenAPI
-
-当前业务接口：
-
-- POST /api/v1/products/documents：上传 PDF/DOCX 并创建第一阶段任务。
-- GET /api/v1/products/documents/{document_id}/scope-analysis：查询父分析及第二阶段兼容状态字段。
-- PUT /api/v1/products/documents/{document_id}/scope-analysis/human-review：提交 UNKNOWN 的人工结论。
-- POST /api/v1/products/documents/{document_id}/scope-analysis/retry：重试 FAILED 父任务。
-- GET /api/v1/products/documents/{document_id}/model-scope-analysis/result：流式下载已完成的派生 JSON。
-- POST /api/v1/products/documents/{document_id}/model-scope-analysis/retry：重试 FAILED 第二阶段任务。
-
-第二阶段查询兼容字段包括 model_scope_status、model_scope_error_code、model_scope_analysis_version、model_scope_result_available。
-
-Scalar 是唯一交互式 API 文档入口，路径为 /scalar。所有新增 HTTP 业务接口必须进入 FastAPI OpenAPI。
-
-## 12. 部署与运行条件
-
-- PostgreSQL、MinIO 是产品文档流程的基础依赖。
-- PDF 全文解析需要 MinerU 3.4.4；DOCX 解析不需要 MinerU。
-- ProductScopeWorker 和 ProductModelScopeWorker 必须独立启动。
-- 两个需要 LLM 的 Worker 均需配置 DeepSeek 密钥。
-- 类别向量完整流程需要 Elasticsearch 与 qwen3.7-text-embedding 服务；密钥和实际连接信息不得提交仓库。
-- 产品知识分块固定使用本地 Qwen3-Embedding tokenizer；`tokenizers==0.23.1` 与 tokenizer JSON 均须离线准备并校验固定 SHA-256，运行时不得联网下载。
-- 当前迁移链包含：
-  - 20260802_01：原始产品文档。
-  - 20260804_02：第一阶段范围分析、步骤和人工审核。
-  - 20260804_03：允许 DOCX。
-  - 20260804_04：DOCX 结构窗口阶段。
-  - 20260806_05：第二阶段逐块型号范围任务。
-  - 20260806_06：类别画像四表。
-  - 20260808_07：产品、产品语义块和产品 KV 参数表。
-
-## 13. 最近验证基线
-
-以下是已经记录的最近一次真实验证，不代表本次纯文档重写重新运行了全部测试：
-
-- 多型号逐块范围功能完成时：完整测试 121 passed、5 skipped；第二阶段真实适配器端到端测试 2 passed；PostgreSQL 仓储集成测试 2 passed。
-- 迁移 20260806_05：独立临时数据库完成 upgrade head → downgrade 20260804_04 → upgrade head。
-- 类别画像：领域测试 10 passed；真实 PostgreSQL 集成测试 1 passed。
-- 类别画像完成后的仓库完整测试：131 passed、6 skipped。
-- 迁移 20260806_06：已验证 downgrade 20260806_05 → upgrade head，且 alembic check 无漂移。
-- 产品按型号分块完成后：默认完整测试 `166 passed、11 skipped`；真实 PostgreSQL 产品仓储与真实 MinIO 分块集成测试 `3 passed`；`alembic check` 无漂移。
-
-跳过项由显式集成环境开关控制，不能把 skipped 解释为测试通过。后续功能完成后，应使用最新真实命令和结果替换本节基线。
-
-## 14. 已知边界与后续约束
-
-- 第一阶段遗漏的型号不会被第二阶段自动发现或扩充；这是已接受的白名单约束。
-- DOCX 未渲染时没有可靠物理页映射。
-- 类别画像目前没有管理 HTTP API，Elasticsearch 召回适配层也不属于当前 PostgreSQL 仓储职责。
-- 当前类别表只保存最新状态；如未来需要版本审计，必须新增明确版本模型和迁移，不能复用 updated_at 冒充历史。
-- 若未来接入招标文档解析、产品召回和匹配报告，任何证据冲突必须保留 UNKNOWN，并沿 DocumentIR、类别边界和模型事实保存完整证据链。
-
 ## 15. 变更记录
 
 - 2026-08-06：完成产品文档第一阶段范围分析、第二阶段逐块型号适用范围及类别画像数据模型。
@@ -423,7 +367,7 @@ Scalar 是唯一交互式 API 文档入口，路径为 /scalar。所有新增 HT
 
 产品知识只使用原始文档版本作为版本边界，不创建独立产品内容版本。关系固定为 `ori_documents 1:N products`、`product_categories 1:N products`、`products 1:N product_semantic_texts` 和 `products 1:N product_specifications`。
 
-`products` 保存 `id`、固定为 2 的 `category_level`、`category_id`、`document_id`、产品名称、可空具体型号、实际使用的 MinIO 派生 JSON 对象键及其 SHA-256、人工状态、向量聚合状态和时间戳。`document_id` 直接关联 `ori_documents.id`，产品版本统一读取对应原始文档的 `version`；不保存分析任务 ID、扩展 metadata、来源 schema 版本、型号归一键、厂商、品牌、别名或独立内容版本。类别表增加 `(id, category_level)` 唯一约束，产品通过组合外键和 `category_level = 2` 检查在 PostgreSQL 层保证只能属于第二级类别。同一文档版本内，无型号产品按 `(document_id, name)` 唯一，有型号产品按 `(document_id, name, model)` 唯一；不同原始文档版本允许出现相同产品。
+`products` 保存 `id`， `category_level`、`category_id`、`document_id`、产品名称、可空具体型号、实际使用的 MinIO 派生 JSON 对象键及其 SHA-256、人工状态、向量聚合状态和时间戳。`document_id` 直接关联 `ori_documents.id`，产品版本统一读取对应原始文档的 `version`；不保存分析任务 ID、扩展 metadata、来源 schema 版本、型号归一键、厂商、品牌、别名或独立内容版本。类别表增加 `(id, category_level)` 唯一约束，产品通过组合外键和 `category_level = 2` 检查在 PostgreSQL 层保证只能属于第二级类别。同一文档版本内，无型号产品按 `(document_id, name)` 唯一，有型号产品按 `(document_id, name, model)` 唯一；不同原始文档版本允许出现相同产品。
 
 `product_semantic_texts` 不区分语义类型，每行保存一个产品语义块、语义文本 SHA-256、非空来源证据数组、`sequence_no`、固定的 embedding 模型与维度、确定性 ES 文档 ID、向量状态、受限错误码和时间戳。`sequence_no` 是合并与切分完成后在单个产品内从 1 开始的连续顺序，`(product_id, sequence_no)` 唯一。实际向量只保存在 Elasticsearch，PostgreSQL 不保存向量列。
 

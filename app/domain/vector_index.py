@@ -14,6 +14,7 @@ from app.domain.product import (
     ProductSourceReference,
     ProductStatus,
 )
+from app.domain.product_profile import ProductProfileVectorType
 from app.shared.constants import (
     DEFAULT_EMBEDDING_DIMENSION,
     DEFAULT_EMBEDDING_MODEL,
@@ -99,7 +100,7 @@ class CategoryVectorDocument(BaseModel):
     @computed_field
     @property
     def is_active(self) -> bool:
-        return self.category_status is CategoryStatus.ACTIVE
+        return self.category_status is CategoryStatus.DONE
 
 
 class ProductVectorDocument(BaseModel):
@@ -109,7 +110,8 @@ class ProductVectorDocument(BaseModel):
 
     document_id: str = Field(min_length=1, max_length=VECTOR_DOCUMENT_ID_MAX_LENGTH)
     product_id: UUID
-    category_id: UUID
+    # 产品在完成类别关联前也必须能够建立可检索投影，因此该字段允许为空。
+    category_id: UUID | None = None
     source_document_id: UUID
     product_name: str = Field(min_length=1)
     product_model: str | None = None
@@ -150,6 +152,61 @@ class ProductVectorDocument(BaseModel):
         if self.dimension != DEFAULT_EMBEDDING_DIMENSION:
             raise ValueError("unsupported product vector dimension")
         return self
+
+
+class ProductProfileVectorDocument(BaseModel):
+    """Product 单个画像面的独立 ES 文档，不与原全文语义块混存。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=VECTOR_DOCUMENT_ID_MAX_LENGTH)
+    product_id: UUID
+    category_id: UUID | None = None
+    source_document_id: UUID
+    product_name: str = Field(min_length=1)
+    product_model: str | None = None
+    product_status: ProductStatus
+    vector_type: ProductProfileVectorType
+    source_text: str = Field(min_length=1)
+    source_hash: str
+    has_content: bool
+    model_name: str = DEFAULT_EMBEDDING_MODEL
+    dimension: int = DEFAULT_EMBEDDING_DIMENSION
+    generation: int = Field(ge=1)
+    embedding: tuple[float, ...]
+
+    @field_validator("document_id", "product_name", "source_text")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        return _require_non_blank(value)
+
+    @field_validator("product_model")
+    @classmethod
+    def normalize_model(cls, value: str | None) -> str | None:
+        return None if value is None else _require_non_blank(value)
+
+    @field_validator("source_hash")
+    @classmethod
+    def require_hash(cls, value: str) -> str:
+        return _require_source_hash(value)
+
+    @field_validator("embedding")
+    @classmethod
+    def require_embedding(cls, values: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_finite_embedding(values)
+
+    @model_validator(mode="after")
+    def require_embedding_contract(self) -> Self:
+        if self.model_name != DEFAULT_EMBEDDING_MODEL:
+            raise ValueError("unsupported product profile vector model")
+        if self.dimension != DEFAULT_EMBEDDING_DIMENSION:
+            raise ValueError("unsupported product profile vector dimension")
+        return self
+
+    @computed_field
+    @property
+    def is_active(self) -> bool:
+        return self.product_status is ProductStatus.DONE
 
 
 class VectorWriteResult(BaseModel):

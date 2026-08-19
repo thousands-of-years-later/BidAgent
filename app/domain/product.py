@@ -29,8 +29,6 @@ from app.shared.constants import (
 )
 
 
-# 产品只能挂在现有类别树的第二层；该常量同时用于领域校验和数据库约束。
-PRODUCT_CATEGORY_LEVEL = 2
 PRODUCT_NAME_MAX_LENGTH = 255
 PRODUCT_MODEL_MAX_LENGTH = 255
 PRODUCT_SOURCE_OBJECT_KEY_MAX_LENGTH = OBJECT_KEY_MAX_LENGTH
@@ -46,19 +44,17 @@ SHA256_HEX_PATTERN = re.compile(
 
 
 class ProductStatus(StrEnum):
-    """具体文档版本下产品记录的人工业务状态。"""
+    """具体文档版本下产品记录是否完成的人工业务状态。"""
 
-    DRAFT = "DRAFT"
-    ACTIVE = "ACTIVE"
-    INACTIVE = "INACTIVE"
+    DONE = "DONE"
+    NOT_DONE = "NOT_DONE"
 
 
 class ProductEmbeddingStatus(StrEnum):
-    """产品及单个语义块在 Elasticsearch 中的向量同步状态。"""
+    """产品及单个语义块的向量同步是否完成；失败由错误码保留。"""
 
-    DIRTY = "DIRTY"
-    READY = "READY"
-    FAILED = "FAILED"
+    DONE = "DONE"
+    NOT_DONE = "NOT_DONE"
 
 
 class ProductFactStatus(StrEnum):
@@ -136,8 +132,6 @@ class ProductData(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    category_id: UUID
-    category_level: int = PRODUCT_CATEGORY_LEVEL
     document_id: UUID
     name: str = Field(min_length=1, max_length=PRODUCT_NAME_MAX_LENGTH)
     model: str | None = Field(default=None, max_length=PRODUCT_MODEL_MAX_LENGTH)
@@ -146,7 +140,7 @@ class ProductData(BaseModel):
         max_length=PRODUCT_SOURCE_OBJECT_KEY_MAX_LENGTH,
     )
     source_hash: str
-    status: ProductStatus = ProductStatus.DRAFT
+    status: ProductStatus = ProductStatus.NOT_DONE
 
     @field_validator("name")
     @classmethod
@@ -179,21 +173,23 @@ class ProductData(BaseModel):
     def validate_source_hash(cls, value: str) -> str:
         return _require_sha256(value)
 
-    @field_validator("category_level")
-    @classmethod
-    def require_level_two_category(cls, value: int) -> int:
-        if value != PRODUCT_CATEGORY_LEVEL:
-            raise ValueError("product category level must be 2")
-        return value
-
-
 class Product(ProductData):
     """从 PostgreSQL 读取的产品当前快照。"""
 
     id: UUID
+    # 当前产品创建流程不执行分类，因此两个字段均为空；成对校验为未来恢复关联预留边界。
+    category_id: UUID | None = None
+    category_level: int | None = Field(default=None, ge=1)
     embedding_status: ProductEmbeddingStatus
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def require_complete_category_assignment(self) -> Self:
+        """禁止只保存类别 ID 或只保存层级，避免形成无法验证的半关联快照。"""
+        if (self.category_id is None) != (self.category_level is None):
+            raise ValueError("product category id and level must both be null or non-null")
+        return self
 
 
 class ProductSemanticTextData(BaseModel):

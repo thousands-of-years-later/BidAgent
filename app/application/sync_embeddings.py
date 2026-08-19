@@ -71,7 +71,7 @@ class SyncCategoryEmbeddingHandler:
         worker_id: str,
     ) -> EmbeddingSyncOutcome:
         category = work_item.category
-        if category.status is not CategoryStatus.ACTIVE:
+        if category.status is not CategoryStatus.DONE:
             try:
                 results = await self._vector_index.deactivate_category_documents(
                     category

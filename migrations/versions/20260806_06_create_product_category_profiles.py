@@ -83,8 +83,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "feature_type IN ('PURPOSE', 'SCENARIO', 'TARGET_OBJECT', 'FUNCTION', "
-            "'TECHNOLOGY')",
+            "feature_type IN ('用途', '适用场景', '适用对象', '功能', '核心技术')",
             name="ck_product_category_features_type",
         ),
         sa.CheckConstraint(
@@ -164,8 +163,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "vector_type IN ('IDENTITY', 'PURPOSE', 'FUNCTION', 'TECHNOLOGY', "
-            "'SCENARIO', 'FULL_PROFILE')",
+            "vector_type IN ('用途', '适用场景', '适用对象', '功能', '核心技术', "
+            "'综合画像')",
             name="ck_product_category_embeddings_type",
         ),
         sa.CheckConstraint(

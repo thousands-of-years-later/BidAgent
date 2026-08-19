@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import (
@@ -12,18 +11,17 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
-    Numeric,
     SmallInteger,
     String,
     Text,
     UniqueConstraint,
     Uuid,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.domain.category_profile import (
     CATEGORY_EMBEDDING_DIMENSION,
+    CATEGORY_EMBEDDING_ERROR_CODE_MAX_LENGTH,
     CATEGORY_EMBEDDING_MODEL,
     BoundaryStatus,
     CategoryEmbeddingStatus,
@@ -86,7 +84,8 @@ class ProductCategoryModel(Base):
             name="ck_product_categories_embedding_lease_pair",
         ),
         CheckConstraint(
-            "embedding_lease_owner IS NULL OR embedding_status = 'DIRTY'",
+            "embedding_lease_owner IS NULL OR "
+            "(embedding_status = 'NOT_DONE' AND embedding_error_code IS NULL)",
             name="ck_product_categories_embedding_lease_dirty",
         ),
         CheckConstraint(
@@ -98,12 +97,13 @@ class ProductCategoryModel(Base):
             name="ck_product_categories_parent_not_self",
         ),
         CheckConstraint(
-            "status <> 'ACTIVE' OR btrim(definition) <> ''",
+            "status <> 'DONE' OR btrim(definition) <> ''",
             name="ck_product_categories_active_definition",
         ),
         CheckConstraint(
-            "jsonb_typeof(examples) = 'object'",
-            name="ck_product_categories_examples_object",
+            "(embedding_status = 'DONE' AND embedding_error_code IS NULL) OR "
+            "embedding_status = 'NOT_DONE'",
+            name="ck_product_categories_embedding_error_state",
         ),
         # 产品使用 (category_id, category_level) 组合外键，将 level=2 要求下沉到数据库。
         UniqueConstraint(
@@ -133,12 +133,14 @@ class ProductCategoryModel(Base):
     definition: Mapped[str] = mapped_column(Text, nullable=False)
     keywords: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     search_boost_terms: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
-    examples: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(
         String(CATEGORY_STATUS_MAX_LENGTH), nullable=False
     )
     embedding_status: Mapped[str] = mapped_column(
         String(CATEGORY_STATUS_MAX_LENGTH), nullable=False
+    )
+    embedding_error_code: Mapped[str | None] = mapped_column(
+        String(CATEGORY_EMBEDDING_ERROR_CODE_MAX_LENGTH), nullable=True
     )
     embedding_generation: Mapped[int] = mapped_column(
         BigInteger,
@@ -164,10 +166,6 @@ class ProductCategoryFeatureModel(Base):
             f"feature_type IN ({CATEGORY_FEATURE_TYPE_SQL_VALUES})",
             name="ck_product_category_features_type",
         ),
-        CheckConstraint(
-            "weight IS NULL OR (weight > 0 AND weight <= 1)",
-            name="ck_product_category_features_semantic_weight",
-        ),
         UniqueConstraint(
             "category_id",
             "feature_type",
@@ -192,7 +190,6 @@ class ProductCategoryFeatureModel(Base):
     )
     feature_text: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    weight: Mapped[Decimal | None] = mapped_column(Numeric(6, 3), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

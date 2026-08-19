@@ -48,10 +48,11 @@ def _enabled() -> bool:
 
 def _active_features() -> tuple[CategoryFeature, ...]:
     return (
-        CategoryFeature(feature_type=CategoryFeatureType.PURPOSE, feature_text="监测"),
-        CategoryFeature(feature_type=CategoryFeatureType.SCENARIO, feature_text="ICU"),
-        CategoryFeature(feature_type=CategoryFeatureType.FUNCTION, feature_text="采集"),
-        CategoryFeature(feature_type=CategoryFeatureType.TECHNOLOGY, feature_text="ECG"),
+        CategoryFeature(feature_type=CategoryFeatureType.用途, feature_text="监测"),
+        CategoryFeature(feature_type=CategoryFeatureType.适用场景, feature_text="ICU"),
+        CategoryFeature(feature_type=CategoryFeatureType.适用对象, feature_text="患者"),
+        CategoryFeature(feature_type=CategoryFeatureType.功能, feature_text="采集"),
+        CategoryFeature(feature_type=CategoryFeatureType.核心技术, feature_text="ECG"),
     )
 
 
@@ -83,9 +84,8 @@ async def _exercise_malformed_category_claim() -> None:
                         definition="缺少语义特征",
                         keywords=[],
                         search_boost_terms=[],
-                        examples={},
-                        status=CategoryStatus.ACTIVE.value,
-                        embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                        status=CategoryStatus.DONE.value,
+                        embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                         created_at=MALFORMED_CATEGORY_TIME,
                         updated_at=MALFORMED_CATEGORY_TIME,
                     )
@@ -97,7 +97,7 @@ async def _exercise_malformed_category_claim() -> None:
                     name=f"坏记录之后的有效类别-{uuid4()}",
                     category_level=1,
                     definition="用于验证队列继续扫描",
-                    status=CategoryStatus.ACTIVE,
+                    status=CategoryStatus.DONE,
                     features=_active_features(),
                 )
             )
@@ -113,7 +113,8 @@ async def _exercise_malformed_category_claim() -> None:
         async with sessions() as session:
             malformed = await session.get(ProductCategoryModel, malformed_id)
             assert malformed is not None
-            assert malformed.embedding_status == CategoryEmbeddingStatus.FAILED.value
+            assert malformed.embedding_status == CategoryEmbeddingStatus.NOT_DONE.value
+            assert malformed.embedding_error_code is not None
             assert malformed.embedding_lease_owner is None
             assert malformed.embedding_lease_until is None
     finally:
@@ -144,7 +145,7 @@ async def _exercise_category_claim() -> None:
                     name=f"租约类别-{uuid4()}",
                     category_level=1,
                     definition="租约测试",
-                    status=CategoryStatus.ACTIVE,
+                    status=CategoryStatus.DONE,
                     features=_active_features(),
                 )
             )
@@ -209,9 +210,8 @@ async def _exercise_product_claim() -> None:
                             definition="一级",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status="ACTIVE",
-                            embedding_status="DIRTY",
+                            status="DONE",
+                            embedding_status="NOT_DONE",
                             created_at=NOW,
                             updated_at=NOW,
                         ),
@@ -223,9 +223,8 @@ async def _exercise_product_claim() -> None:
                             definition="二级",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status="ACTIVE",
-                            embedding_status="DIRTY",
+                            status="DONE",
+                            embedding_status="NOT_DONE",
                             created_at=NOW,
                             updated_at=NOW,
                         ),
@@ -247,13 +246,12 @@ async def _exercise_product_claim() -> None:
                 await repository.create_products_from_document(
                     (
                         ProductData(
-                            category_id=category_id,
                             document_id=document_id,
                             name="心电图机",
                             model="M1",
                             source_object_key="product-scope/test.json",
                             source_hash=SHA256_ZERO,
-                            status=ProductStatus.ACTIVE,
+                            status=ProductStatus.DONE,
                         ),
                     )
                 )
@@ -304,7 +302,7 @@ async def _exercise_product_claim() -> None:
                 worker_id="worker-a",
                 generation=semantic.embedding_generation,
             )
-            assert ready.embedding_status.value == "READY"
+            assert ready.embedding_status.value == "DONE"
     finally:
         async with sessions() as session:
             async with session.begin():

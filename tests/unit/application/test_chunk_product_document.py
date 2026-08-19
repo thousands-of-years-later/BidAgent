@@ -75,14 +75,15 @@ def _scoped(document_id: UUID) -> ScopedDocumentIR:
 def _product(document_id: UUID, model: str) -> Product:
     return Product(
         id=uuid4(),
-        category_id=uuid4(),
+        category_id=None,
+        category_level=None,
         document_id=document_id,
         name="心电图机",
         model=model,
         source_object_key=SOURCE_KEY,
         source_hash=SOURCE_HASH,
-        status=ProductStatus.ACTIVE,
-        embedding_status=ProductEmbeddingStatus.DIRTY,
+        status=ProductStatus.DONE,
+        embedding_status=ProductEmbeddingStatus.NOT_DONE,
         created_at=NOW,
         updated_at=NOW,
     )

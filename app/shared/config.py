@@ -35,6 +35,14 @@ from app.shared.constants import (
     DEFAULT_EMBEDDING_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_EMBEDDING_WORKER_LEASE_SECONDS,
     DEFAULT_EMBEDDING_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_PRODUCT_PROFILE_RERANK_MIN_SCORE,
+    DEFAULT_PRODUCT_PROFILE_VECTOR_MIN_SIMILARITY,
+    DEFAULT_PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_PRODUCT_PROFILE_WORKER_LEASE_SECONDS,
+    DEFAULT_PRODUCT_PROFILE_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_RERANK_MAX_RETRIES,
+    DEFAULT_RERANK_RETRY_BACKOFF_SECONDS,
+    DEFAULT_RERANK_TIMEOUT_SECONDS,
     DEFAULT_MINERU_BASE_URL,
     DEFAULT_MINERU_BACKEND,
     DEFAULT_MINERU_CONNECT_TIMEOUT_SECONDS,
@@ -253,6 +261,60 @@ class Settings(BaseSettings):
         validation_alias="EMBEDDING_WORKER_HEARTBEAT_SECONDS",
         gt=0,
     )
+    rerank_base_url: HttpUrl | None = Field(
+        default=None,
+        validation_alias="RERANK_BASE_URL",
+    )
+    rerank_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="RERANK_API_KEY",
+    )
+    rerank_model: str | None = Field(
+        default=None,
+        validation_alias="RERANK_MODEL",
+    )
+    rerank_timeout_seconds: float = Field(
+        default=DEFAULT_RERANK_TIMEOUT_SECONDS,
+        validation_alias="RERANK_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    rerank_max_retries: int = Field(
+        default=DEFAULT_RERANK_MAX_RETRIES,
+        validation_alias="RERANK_MAX_RETRIES",
+        ge=0,
+    )
+    rerank_retry_backoff_seconds: float = Field(
+        default=DEFAULT_RERANK_RETRY_BACKOFF_SECONDS,
+        validation_alias="RERANK_RETRY_BACKOFF_SECONDS",
+        ge=0,
+    )
+    product_profile_vector_min_similarity: float = Field(
+        default=DEFAULT_PRODUCT_PROFILE_VECTOR_MIN_SIMILARITY,
+        validation_alias="PRODUCT_PROFILE_VECTOR_MIN_SIMILARITY",
+        ge=-1,
+        le=1,
+    )
+    product_profile_rerank_min_score: float = Field(
+        default=DEFAULT_PRODUCT_PROFILE_RERANK_MIN_SCORE,
+        validation_alias="PRODUCT_PROFILE_RERANK_MIN_SCORE",
+        ge=0,
+        le=1,
+    )
+    product_profile_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_PRODUCT_PROFILE_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="PRODUCT_PROFILE_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    product_profile_worker_lease_seconds: float = Field(
+        default=DEFAULT_PRODUCT_PROFILE_WORKER_LEASE_SECONDS,
+        validation_alias="PRODUCT_PROFILE_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    product_profile_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
     scope_worker_poll_interval_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
         validation_alias="SCOPE_WORKER_POLL_INTERVAL_SECONDS",
@@ -316,6 +378,26 @@ class Settings(BaseSettings):
         if self.embedding_worker_heartbeat_seconds >= self.embedding_worker_lease_seconds:
             raise ValueError(
                 "EMBEDDING_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
+        rerank_values = (
+            self.rerank_base_url,
+            self.rerank_api_key,
+            self.rerank_model,
+        )
+        if any(value is not None for value in rerank_values) and not all(
+            value is not None for value in rerank_values
+        ):
+            raise ValueError(
+                "RERANK_BASE_URL, RERANK_API_KEY and RERANK_MODEL must be configured together"
+            )
+        if self.rerank_model is not None and not self.rerank_model.strip():
+            raise ValueError("RERANK_MODEL must not be blank")
+        if (
+            self.product_profile_worker_heartbeat_seconds
+            >= self.product_profile_worker_lease_seconds
+        ):
+            raise ValueError(
+                "PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
             )
         return self
 

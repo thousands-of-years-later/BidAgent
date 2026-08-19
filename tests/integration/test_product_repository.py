@@ -43,20 +43,18 @@ def _integration_tests_enabled() -> bool:
 
 
 def _product_data(
-    category_id: UUID,
     document_id: UUID,
     *,
     name: str = "心电图机",
     model: str | None = None,
 ) -> ProductData:
     return ProductData(
-        category_id=category_id,
         document_id=document_id,
         name=name,
         model=model,
         source_object_key=f"product-scope/{document_id}/document_ir-v2.0.json",
         source_hash=SHA256_ZERO,
-        status="ACTIVE",
+        status="DONE",
     )
 
 
@@ -105,9 +103,8 @@ async def _exercise_atomic_document_knowledge() -> None:
                             definition="一级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -119,9 +116,8 @@ async def _exercise_atomic_document_knowledge() -> None:
                             definition="二级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -142,8 +138,8 @@ async def _exercise_atomic_document_knowledge() -> None:
             repository = SqlAlchemyProductRepository(session)
             products = await repository.create_products_from_document(
                 (
-                    _product_data(category_id, document_id, model="M1"),
-                    _product_data(category_id, document_id, model="M2"),
+                    _product_data(document_id, model="M1"),
+                    _product_data(document_id, model="M2"),
                 )
             )
             product_ids.extend(product.id for product in products)
@@ -279,9 +275,8 @@ async def _exercise_repository() -> None:
                             definition="一级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -293,9 +288,8 @@ async def _exercise_repository() -> None:
                             definition="二级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -312,14 +306,16 @@ async def _exercise_repository() -> None:
                     ]
                 )
 
-        product_data = _product_data(category_id, document_id)
+        product_data = _product_data(document_id)
         async with session_factory() as session:
             repository = SqlAlchemyProductRepository(session)
             products = await repository.create_products_from_document((product_data,))
             created_product_ids.extend(product.id for product in products)
             assert len(products) == 1
             assert products[0].model is None
-            assert products[0].embedding_status is ProductEmbeddingStatus.DIRTY
+            assert products[0].category_id is None
+            assert products[0].category_level is None
+            assert products[0].embedding_status is ProductEmbeddingStatus.NOT_DONE
 
         async with session_factory() as session:
             repository = SqlAlchemyProductRepository(session)
@@ -335,13 +331,6 @@ async def _exercise_repository() -> None:
             repository = SqlAlchemyProductRepository(session)
             with pytest.raises(ProductPersistenceConflictError):
                 await repository.create_products_from_document((conflicting_product,))
-
-        async with session_factory() as session:
-            repository = SqlAlchemyProductRepository(session)
-            with pytest.raises(InvalidProductError):
-                await repository.create_products_from_document(
-                    (_product_data(root_id, document_id, name="错误层级产品"),)
-                )
 
         semantic_items = (
             ProductSemanticTextData(
@@ -381,13 +370,13 @@ async def _exercise_repository() -> None:
                 sequence_no=1,
                 source_hash=semantic_items[0].source_hash,
             )
-            assert product.embedding_status is ProductEmbeddingStatus.DIRTY
+            assert product.embedding_status is ProductEmbeddingStatus.NOT_DONE
             product = await repository.mark_embedding_ready(
                 created_product_ids[0],
                 sequence_no=2,
                 source_hash=semantic_items[1].source_hash,
             )
-            assert product.embedding_status is ProductEmbeddingStatus.READY
+            assert product.embedding_status is ProductEmbeddingStatus.DONE
 
         async with session_factory() as session:
             repository = SqlAlchemyProductRepository(session)
@@ -396,13 +385,13 @@ async def _exercise_repository() -> None:
                 sequence_no=2,
                 error_code="ElasticsearchTimeoutError",
             )
-            assert failed.embedding_status is ProductEmbeddingStatus.FAILED
+            assert failed.embedding_status is ProductEmbeddingStatus.NOT_DONE
             recovered = await repository.mark_embedding_ready(
                 created_product_ids[0],
                 sequence_no=2,
                 source_hash=semantic_items[1].source_hash,
             )
-            assert recovered.embedding_status is ProductEmbeddingStatus.READY
+            assert recovered.embedding_status is ProductEmbeddingStatus.DONE
 
         async with session_factory() as session:
             repository = SqlAlchemyProductRepository(session)

@@ -27,7 +27,6 @@ from app.domain.category_profile import (
     CATEGORY_EMBEDDING_MODEL,
 )
 from app.domain.product import (
-    PRODUCT_CATEGORY_LEVEL,
     PRODUCT_EMBEDDING_MODEL_MAX_LENGTH,
     PRODUCT_ERROR_CODE_MAX_LENGTH,
     PRODUCT_ES_DOCUMENT_ID_MAX_LENGTH,
@@ -73,8 +72,9 @@ class ProductModel(Base):
     __tablename__ = "products"
     __table_args__ = (
         CheckConstraint(
-            f"category_level = {PRODUCT_CATEGORY_LEVEL}",
-            name="ck_products_category_level_two",
+            "(category_id IS NULL AND category_level IS NULL) OR "
+            "(category_id IS NOT NULL AND category_level IS NOT NULL)",
+            name="ck_products_category_assignment_pair",
         ),
         CheckConstraint(
             "btrim(name) <> ''",
@@ -104,7 +104,7 @@ class ProductModel(Base):
             ["category_id", "category_level"],
             ["product_categories.id", "product_categories.category_level"],
             ondelete="RESTRICT",
-            name="fk_products_category_level_two",
+            name="fk_products_category_assignment",
         ),
         Index("ix_products_category_status", "category_id", "status"),
         Index("ix_products_document", "document_id"),
@@ -126,8 +126,8 @@ class ProductModel(Base):
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    category_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
-    category_level: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    category_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    category_level: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     document_id: Mapped[UUID] = mapped_column(
         Uuid,
         ForeignKey("ori_documents.id", ondelete="RESTRICT"),
@@ -194,14 +194,15 @@ class ProductSemanticTextModel(Base):
             name="ck_product_semantic_texts_embedding_lease_pair",
         ),
         CheckConstraint(
-            "embedding_lease_owner IS NULL OR embedding_status = 'DIRTY'",
+            "embedding_lease_owner IS NULL OR "
+            "(embedding_status = 'NOT_DONE' AND error_code IS NULL)",
             name="ck_product_semantic_texts_embedding_lease_dirty",
         ),
         CheckConstraint(
-            "(embedding_status = 'DIRTY' AND error_code IS NULL AND embedded_at IS NULL) "
-            "OR (embedding_status = 'READY' AND error_code IS NULL "
+            "(embedding_status = 'NOT_DONE' AND error_code IS NULL AND embedded_at IS NULL) "
+            "OR (embedding_status = 'DONE' AND error_code IS NULL "
             "AND embedded_at IS NOT NULL) "
-            "OR (embedding_status = 'FAILED' AND error_code IS NOT NULL "
+            "OR (embedding_status = 'NOT_DONE' AND error_code IS NOT NULL "
             "AND embedded_at IS NULL)",
             name="ck_product_semantic_texts_embedding_state_fields",
         ),

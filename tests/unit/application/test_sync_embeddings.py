@@ -38,20 +38,21 @@ NOW = datetime(2026, 8, 10, tzinfo=UTC)
 VECTOR = tuple(0.01 for _ in range(DEFAULT_EMBEDDING_DIMENSION))
 
 
-def _category(status: CategoryStatus = CategoryStatus.ACTIVE) -> CategoryProfile:
+def _category(status: CategoryStatus = CategoryStatus.DONE) -> CategoryProfile:
     return CategoryProfile(
         id=uuid4(),
         name="心电监护设备",
         category_level=1,
         definition="用于连续采集心电信号",
         status=status,
-        embedding_status=CategoryEmbeddingStatus.DIRTY,
+        embedding_status=CategoryEmbeddingStatus.NOT_DONE,
         embedding_generation=3,
         features=(
-            CategoryFeature(feature_type=CategoryFeatureType.PURPOSE, feature_text="心电监测"),
-            CategoryFeature(feature_type=CategoryFeatureType.SCENARIO, feature_text="ICU"),
-            CategoryFeature(feature_type=CategoryFeatureType.FUNCTION, feature_text="采集 ECG"),
-            CategoryFeature(feature_type=CategoryFeatureType.TECHNOLOGY, feature_text="十二导联"),
+            CategoryFeature(feature_type=CategoryFeatureType.用途, feature_text="心电监测"),
+            CategoryFeature(feature_type=CategoryFeatureType.适用场景, feature_text="ICU"),
+            CategoryFeature(feature_type=CategoryFeatureType.适用对象, feature_text="患者"),
+            CategoryFeature(feature_type=CategoryFeatureType.功能, feature_text="采集 ECG"),
+            CategoryFeature(feature_type=CategoryFeatureType.核心技术, feature_text="十二导联"),
         ),
         created_at=NOW,
         updated_at=NOW,
@@ -63,14 +64,15 @@ def _product_work_item() -> ProductEmbeddingWorkItem:
     return ProductEmbeddingWorkItem(
         product=Product(
             id=product_id,
-            category_id=uuid4(),
+            category_id=None,
+            category_level=None,
             document_id=uuid4(),
             name="心电图机",
             model="M1",
             source_object_key="product-scope/test/document.json",
             source_hash="a" * 64,
-            status=ProductStatus.ACTIVE,
-            embedding_status=ProductEmbeddingStatus.DIRTY,
+            status=ProductStatus.DONE,
+            embedding_status=ProductEmbeddingStatus.NOT_DONE,
             created_at=NOW,
             updated_at=NOW,
         ),
@@ -87,7 +89,7 @@ def _product_work_item() -> ProductEmbeddingWorkItem:
                 ),
             ),
             es_document_id=f"product-semantic:{product_id}:1",
-            embedding_status=ProductEmbeddingStatus.DIRTY,
+            embedding_status=ProductEmbeddingStatus.NOT_DONE,
             embedding_generation=2,
             created_at=NOW,
             updated_at=NOW,
@@ -115,11 +117,11 @@ class FakeCategoryRepository:
     async def replace_embedding_metadata(self, category_id, metadata, *, worker_id=None, generation=None):
         self.metadata = metadata
         self.writeback = (worker_id, generation)
-        return self.category.model_copy(update={"embedding_status": CategoryEmbeddingStatus.READY})
+        return self.category.model_copy(update={"embedding_status": CategoryEmbeddingStatus.DONE})
 
     async def mark_embedding_not_applicable(self, category_id, *, worker_id, generation):
         self.not_applicable = True
-        return self.category.model_copy(update={"embedding_status": CategoryEmbeddingStatus.NOT_APPLICABLE})
+        return self.category.model_copy(update={"embedding_status": CategoryEmbeddingStatus.DONE})
 
     async def mark_embedding_failed(self, category_id, *, worker_id=None, generation=None):
         return None
@@ -196,7 +198,7 @@ async def test_category_handler_embeds_and_stores_complete_original_sources() ->
 
 @pytest.mark.asyncio
 async def test_inactive_category_is_deactivated_without_calling_embedding() -> None:
-    category = _category(CategoryStatus.INACTIVE)
+    category = _category(CategoryStatus.NOT_DONE)
     repository = FakeCategoryRepository(category)
     embedding = FakeEmbeddingClient()
     index = FakeVectorIndex()
@@ -243,5 +245,6 @@ async def test_product_handler_preserves_text_and_marks_partial_result_per_row()
         second.semantic_text.semantic_text,
     )
     assert index.product_documents[0].semantic_text == first.semantic_text.semantic_text
+    assert index.product_documents[0].category_id is None
     assert repository.ready[0]["generation"] == first.semantic_text.embedding_generation
     assert repository.released == (second.semantic_text.id,)

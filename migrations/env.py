@@ -29,6 +29,11 @@ from app.infrastructure.db.models.product import (
     ProductSemanticTextModel,
     ProductSpecificationModel,
 )
+from app.infrastructure.db.models.product_profile import (
+    ProductProfileEmbeddingModel,
+    ProductProfileFeatureModel,
+    ProductProfileModel,
+)
 from app.shared.config import get_settings
 
 

@@ -168,9 +168,8 @@ async def _exercise_end_to_end_chunking() -> None:
                             definition="一级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -182,9 +181,8 @@ async def _exercise_end_to_end_chunking() -> None:
                             definition="二级类别定义",
                             keywords=[],
                             search_boost_terms=[],
-                            examples={},
-                            status=CategoryStatus.ACTIVE.value,
-                            embedding_status=CategoryEmbeddingStatus.DIRTY.value,
+                            status=CategoryStatus.DONE.value,
+                            embedding_status=CategoryEmbeddingStatus.NOT_DONE.value,
                             created_at=timestamp,
                             updated_at=timestamp,
                         ),
@@ -206,13 +204,12 @@ async def _exercise_end_to_end_chunking() -> None:
             products = await repository.create_products_from_document(
                 tuple(
                     ProductData(
-                        category_id=category_id,
                         document_id=document_id,
                         name="心电图机",
                         model=model,
                         source_object_key=object_key,
                         source_hash=source_hash,
-                        status=ProductStatus.ACTIVE,
+                        status=ProductStatus.DONE,
                     )
                     for model in ("M1", "M2")
                 )
