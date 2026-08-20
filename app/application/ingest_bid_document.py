@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from starlette.datastructures import UploadFile
+
+from app.application.document_upload import DocumentUploadValidator
+from app.application.ports.bid_document_repository import BidDocumentRepository
+from app.application.ports.object_storage import ObjectStorage
+from app.domain.bid_document import BidDocument
+from app.shared.constants import (
+    BID_DOCUMENT_OBJECT_KEY_PREFIX,
+    DEFAULT_MAX_UPLOAD_SIZE_BYTES,
+    DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
+    DOCUMENT_VERSION_INCREMENT,
+    INITIAL_DOCUMENT_VERSION,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UploadBidDocumentCommand:
+    """统一投标输入文档上传用例的请求。"""
+
+    file: UploadFile
+
+
+@dataclass(frozen=True, slots=True)
+class UploadBidDocumentResult:
+    """已持久化的文档及本次请求是否创建了新版本。"""
+
+    document: BidDocument
+    created: bool
+
+
+class UploadBidDocumentHandler:
+    """存储待后续识别为招标文件或器械参数文件的源文档。"""
+
+    def __init__(
+        self,
+        repository: BidDocumentRepository,
+        object_storage: ObjectStorage,
+        max_upload_size_bytes: int = DEFAULT_MAX_UPLOAD_SIZE_BYTES,
+        upload_chunk_size_bytes: int = DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
+        now: Callable[[], datetime] | None = None,
+        new_id: Callable[[], UUID] = uuid4,
+    ) -> None:
+        self._repository = repository
+        self._object_storage = object_storage
+        self._validator = DocumentUploadValidator(
+            max_upload_size_bytes=max_upload_size_bytes,
+            upload_chunk_size_bytes=upload_chunk_size_bytes,
+        )
+        self._now = now or (lambda: datetime.now(UTC))
+        self._new_id = new_id
+
+    async def execute(
+        self,
+        command: UploadBidDocumentCommand,
+    ) -> UploadBidDocumentResult:
+        """按规范化文件名管理统一版本，并幂等复用同名同内容记录。"""
+        upload = await self._validator.inspect(command.file)
+
+        # 类型尚未识别，因此当前版本锁只以文件名为业务键。
+        async with self._repository.lock_document_name(upload.file_name):
+            existing = await self._repository.get_by_file_name_and_hash(
+                upload.file_name,
+                upload.file_hash,
+            )
+            if existing is not None:
+                return UploadBidDocumentResult(document=existing, created=False)
+
+            latest_version = await self._repository.get_latest_version(upload.file_name)
+            version = (
+                INITIAL_DOCUMENT_VERSION
+                if latest_version is None
+                else latest_version + DOCUMENT_VERSION_INCREMENT
+            )
+            object_key = await self._object_storage.put_document(
+                stream=command.file,
+                content_length=upload.content_length,
+                file_hash=upload.file_hash,
+                file_format=upload.file_format,
+                object_key_prefix=BID_DOCUMENT_OBJECT_KEY_PREFIX,
+            )
+            document = BidDocument(
+                id=self._new_id(),
+                file_name=upload.file_name,
+                file_format=upload.file_format,
+                file_hash=upload.file_hash,
+                version=version,
+                upload_date=self._now().astimezone(UTC),
+                page_count=None,
+                object_key=object_key,
+                document_type=None,
+            )
+            persisted = await self._repository.add(document)
+            return UploadBidDocumentResult(document=persisted, created=True)

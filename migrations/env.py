@@ -9,9 +9,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.infrastructure.db.base import Base
+from app.infrastructure.db.models.bid_document import BidDocumentModel
 from app.infrastructure.db.models.category_profile import (
     ProductCategoryBoundaryModel,
-    ProductCategoryEmbeddingModel,
     ProductCategoryFeatureModel,
     ProductCategoryModel,
 )
@@ -33,6 +33,11 @@ from app.infrastructure.db.models.product_profile import (
     ProductProfileEmbeddingModel,
     ProductProfileFeatureModel,
     ProductProfileModel,
+)
+from app.infrastructure.db.models.product_category_classification import (
+    ProductCategoryClassificationAnalysisModel,
+    ProductCategoryClassificationRunModel,
+    ProductCategoryHumanReviewModel,
 )
 from app.shared.config import get_settings
 

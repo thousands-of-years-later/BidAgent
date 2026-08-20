@@ -7,7 +7,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
-from app.domain.category_profile import CategoryProfile, CategoryStatus, CategoryVectorType
+from app.domain.category_profile import (
+    CategoryEmbeddingSource,
+    CategoryProfile,
+    CategoryStatus,
+    CategoryVectorType,
+    validate_complete_embedding_source_set,
+)
 from app.domain.product import (
     Product,
     ProductSemanticText,
@@ -229,11 +235,20 @@ class VectorWriteResult(BaseModel):
 
 
 class CategoryEmbeddingWorkItem(BaseModel):
-    """持有数据库租约的单个类别同步输入。"""
+    """持有数据库租约的单个类别及其特征表向量原文。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     category: CategoryProfile
+    sources: tuple[CategoryEmbeddingSource, ...] = ()
+
+    @model_validator(mode="after")
+    def require_complete_sources_for_done_category(self) -> Self:
+        """完成类别必须携带六条来源；非完成类别只执行 ES 去激活。"""
+        if self.category.status is CategoryStatus.DONE or self.sources:
+            validated = validate_complete_embedding_source_set(self.sources)
+            object.__setattr__(self, "sources", validated)
+        return self
 
 
 class ProductEmbeddingWorkItem(BaseModel):

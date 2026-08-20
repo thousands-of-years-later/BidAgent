@@ -4,9 +4,11 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from scalar_fastapi import get_scalar_api_reference
 
+from app.api.bid_document import router as bid_document_router
 from app.api.product import router as product_router
 from app.api.product_scope import router as product_scope_router
 from app.api.product_model_scope import router as product_model_scope_router
+from app.api.product_category_classification import router as product_category_classification_router
 from app.application.classify_product_document_scope import (
     ProductDocumentNotFoundError,
     ProductScopeAnalysisNotFoundError,
@@ -19,6 +21,9 @@ from app.shared.exceptions import (
     FileTooLargeError,
     InvalidDocumentError,
     InvalidProductScopeReviewError,
+    InvalidProductCategoryReviewError,
+    ProductCategoryClassificationConflictError,
+    ProductCategoryClassificationNotFoundError,
     ObjectStorageUnavailableError,
     PersistenceError,
     ProductScopeAnalysisConflictError,
@@ -40,8 +45,10 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
     app.include_router(product_router, prefix="/api/v1")
+    app.include_router(bid_document_router, prefix="/api/v1")
     app.include_router(product_scope_router, prefix="/api/v1")
     app.include_router(product_model_scope_router, prefix="/api/v1")
+    app.include_router(product_category_classification_router, prefix="/api/v1")
     _register_exception_handlers(app)
 
     @app.get(SCALAR_ROUTE_PATH, include_in_schema=False)
@@ -85,6 +92,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
             ProductDocumentNotFoundError
             | ProductScopeAnalysisNotFoundError
             | ProductModelScopeAnalysisNotFoundError
+            | ProductCategoryClassificationNotFoundError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -99,6 +107,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | ProductModelScopeAnalysisConflictError
             | InvalidProductScopeReviewError
             | ProductModelScopeResultNotReadyError
+            | ProductCategoryClassificationConflictError
+            | InvalidProductCategoryReviewError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -113,6 +123,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ProductDocumentNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductModelScopeAnalysisNotFoundError, not_found_handler)
+    app.add_exception_handler(ProductCategoryClassificationNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisConflictError, analysis_conflict_handler)
     app.add_exception_handler(
         ProductModelScopeAnalysisConflictError,
@@ -123,6 +134,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
         analysis_conflict_handler,
     )
     app.add_exception_handler(InvalidProductScopeReviewError, analysis_conflict_handler)
+    app.add_exception_handler(ProductCategoryClassificationConflictError, analysis_conflict_handler)
+    app.add_exception_handler(InvalidProductCategoryReviewError, analysis_conflict_handler)
 
 
 app = create_app()

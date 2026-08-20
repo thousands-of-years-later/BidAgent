@@ -49,6 +49,18 @@ class ProductProfilePersistenceConflictError(Exception):
     """画像任务租约、全文快照或 generation 已过期。"""
 
 
+class ProductCategoryClassificationConflictError(Exception):
+    """Product 分类任务租约、版本或输入快照已发生变化。"""
+
+
+class InvalidProductCategoryReviewError(Exception):
+    """人工类别复核的状态、版本或类别选择不符合当前契约。"""
+
+
+class ProductCategoryClassificationNotFoundError(Exception):
+    """指定 Product 不存在当前分类任务。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
 

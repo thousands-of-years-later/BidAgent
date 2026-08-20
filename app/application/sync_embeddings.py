@@ -13,7 +13,6 @@ from app.domain.category_profile import (
     CategoryEmbeddingMetadata,
     CategoryStatus,
     CategoryVectorType,
-    build_category_embedding_sources,
     build_category_vector_es_document_id,
 )
 from app.domain.vector_index import (
@@ -53,7 +52,7 @@ class EmbeddingSyncOutcome(StrEnum):
 
 
 class SyncCategoryEmbeddingHandler:
-    """同步一个已领取类别的六类全文及向量投影。"""
+    """同步一个已领取类别的六条特征 content 及其向量投影。"""
 
     def __init__(
         self,
@@ -92,7 +91,11 @@ class SyncCategoryEmbeddingHandler:
             )
             return EmbeddingSyncOutcome.NOT_APPLICABLE
 
-        sources = build_category_embedding_sources(category.data)
+        # 来源在领取租约的数据库事务中由特征表读取；handler 不再根据类别主体
+        # 重新拼装文本，确保数据库、embedding 请求和 ES 原文使用同一份 content。
+        sources = {
+            item.vector_type: item.content for item in work_item.sources
+        }
         ordered_types = tuple(CategoryVectorType)
         ordered_texts = tuple(sources[vector_type] for vector_type in ordered_types)
         try:

@@ -11,8 +11,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.domain.category_profile import (
     CategoryEmbeddingStatus,
-    CategoryFeature,
-    CategoryFeatureType,
+    CategorySemantic,
+    CategorySemanticAspect,
     CategoryProfileData,
     CategoryStatus,
 )
@@ -23,7 +23,10 @@ from app.domain.product import (
     ProductSourceReference,
     ProductStatus,
 )
-from app.infrastructure.db.models.category_profile import ProductCategoryModel
+from app.infrastructure.db.models.category_profile import (
+    ProductCategoryFeatureModel,
+    ProductCategoryModel,
+)
 from app.infrastructure.db.models.ori_document import OriDocumentModel
 from app.infrastructure.db.models.product import ProductModel
 from app.infrastructure.db.repositories.category_profile_repository import (
@@ -46,13 +49,13 @@ def _enabled() -> bool:
     return os.getenv("RUN_INTEGRATION_TESTS") == "1"
 
 
-def _active_features() -> tuple[CategoryFeature, ...]:
+def _active_semantics() -> tuple[CategorySemantic, ...]:
     return (
-        CategoryFeature(feature_type=CategoryFeatureType.用途, feature_text="监测"),
-        CategoryFeature(feature_type=CategoryFeatureType.适用场景, feature_text="ICU"),
-        CategoryFeature(feature_type=CategoryFeatureType.适用对象, feature_text="患者"),
-        CategoryFeature(feature_type=CategoryFeatureType.功能, feature_text="采集"),
-        CategoryFeature(feature_type=CategoryFeatureType.核心技术, feature_text="ECG"),
+        CategorySemantic(aspect=CategorySemanticAspect.功能, content="1.采集：采集信号。"),
+        CategorySemantic(aspect=CategorySemanticAspect.用途, content="1.监测：持续监测。"),
+        CategorySemantic(aspect=CategorySemanticAspect.适用场景, content="1.ICU：重症监护。"),
+        CategorySemantic(aspect=CategorySemanticAspect.适用对象, content="1.患者：受检人群。"),
+        CategorySemantic(aspect=CategorySemanticAspect.核心技术, content="1.ECG：心电技术。"),
     )
 
 
@@ -74,7 +77,8 @@ async def _exercise_malformed_category_claim() -> None:
     try:
         async with sessions() as session:
             async with session.begin():
-                # 模拟迁移前绕过领域层写入的历史 ACTIVE 类别：主体存在，但没有任何必需语义特征。
+                # 模拟绕过领域层写入的损坏类别：五类人工语义完整，但缺少
+                # 唯一作为综合向量来源的第六条综合画像。
                 session.add(
                     ProductCategoryModel(
                         id=malformed_id,
@@ -90,6 +94,20 @@ async def _exercise_malformed_category_claim() -> None:
                         updated_at=MALFORMED_CATEGORY_TIME,
                     )
                 )
+                # 两个 ORM 模型没有声明 relationship，必须显式 flush 主表，
+                # 让后续特征 INSERT 稳定满足外键而不依赖 flush 排序推断。
+                await session.flush()
+                session.add_all(
+                    ProductCategoryFeatureModel(
+                        id=uuid4(),
+                        category_id=malformed_id,
+                        aspect=semantic.aspect.value,
+                        content=semantic.content,
+                        created_at=MALFORMED_CATEGORY_TIME,
+                        updated_at=MALFORMED_CATEGORY_TIME,
+                    )
+                    for semantic in _active_semantics()
+                )
         async with sessions() as session:
             repository = SqlAlchemyCategoryProfileRepository(session, now=lambda: NOW)
             valid = await repository.create(
@@ -98,7 +116,7 @@ async def _exercise_malformed_category_claim() -> None:
                     category_level=1,
                     definition="用于验证队列继续扫描",
                     status=CategoryStatus.DONE,
-                    features=_active_features(),
+                    semantics=_active_semantics(),
                 )
             )
             valid_id = valid.id
@@ -146,7 +164,7 @@ async def _exercise_category_claim() -> None:
                     category_level=1,
                     definition="租约测试",
                     status=CategoryStatus.DONE,
-                    features=_active_features(),
+                    semantics=_active_semantics(),
                 )
             )
             category_id = category.id
@@ -157,6 +175,8 @@ async def _exercise_category_claim() -> None:
             )
             assert claimed is not None
             assert claimed.category.id == category_id
+            assert len(claimed.sources) == 6
+            assert claimed.sources[0].content == _active_semantics()[0].content
         async with sessions() as session:
             repository = SqlAlchemyCategoryProfileRepository(session, now=lambda: NOW)
             # 集成库可能还存在其他待向量化分类，因此不能用“全局无可领取任务”

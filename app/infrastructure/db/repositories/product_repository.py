@@ -39,6 +39,10 @@ from app.infrastructure.db.models.product_profile import (
     ProductProfileFeatureModel,
     ProductProfileModel,
 )
+from app.infrastructure.db.repositories.product_category_classification_repository import (
+    ensure_product_category_analysis_locked,
+    invalidate_product_category_analysis_locked,
+)
 from app.shared.exceptions import (
     InvalidProductError,
     PersistenceError,
@@ -108,6 +112,12 @@ class SqlAlchemyProductRepository:
                     if model is None:
                         raise PersistenceError("Product insert did not produce a row")
                     self._require_idempotent_match(model, data)
+                    await ensure_product_category_analysis_locked(
+                        self._session,
+                        model.id,
+                        timestamp,
+                        new_id=self._new_id,
+                    )
                     persisted.append(model)
         except SQLAlchemyError as error:
             raise PersistenceError("Product batch persistence failed") from error
@@ -602,6 +612,12 @@ class SqlAlchemyProductRepository:
         timestamp: datetime,
     ) -> None:
         """全文语义输入变化时，在同一事务使当前派生画像及元数据失效。"""
+        await invalidate_product_category_analysis_locked(
+            self._session,
+            product_id,
+            timestamp,
+            new_id=self._new_id,
+        )
         profile = await self._session.scalar(
             select(ProductProfileModel)
             .where(ProductProfileModel.product_id == product_id)

@@ -10,8 +10,8 @@ import pytest
 from app.domain.category_profile import (
     CategoryEmbeddingMetadata,
     CategoryEmbeddingStatus,
-    CategoryFeature,
-    CategoryFeatureType,
+    CategorySemantic,
+    CategorySemanticAspect,
     CategoryProfile,
     CategoryStatus,
     CategoryVectorType,
@@ -63,26 +63,26 @@ def _category() -> CategoryProfile:
         keywords=("心电监护",),
         search_boost_terms=("ECG",),
         status=CategoryStatus.DONE,
-        features=(
-            CategoryFeature(
-                feature_type=CategoryFeatureType.用途,
-                feature_text="连续心电监测",
+        semantics=(
+            CategorySemantic(
+                aspect=CategorySemanticAspect.功能,
+                content="1.采集并显示 ECG 波形：完成波形采集与显示。",
             ),
-            CategoryFeature(
-                feature_type=CategoryFeatureType.适用场景,
-                feature_text="重症监护室",
+            CategorySemantic(
+                aspect=CategorySemanticAspect.用途,
+                content="1.连续心电监测：持续观察患者心电。",
             ),
-            CategoryFeature(
-                feature_type=CategoryFeatureType.适用对象,
-                feature_text="患者",
+            CategorySemantic(
+                aspect=CategorySemanticAspect.适用场景,
+                content="1.重症监护室：用于重症监护。",
             ),
-            CategoryFeature(
-                feature_type=CategoryFeatureType.功能,
-                feature_text="采集并显示 ECG 波形",
+            CategorySemantic(
+                aspect=CategorySemanticAspect.适用对象,
+                content="1.患者：接受监护的人群。",
             ),
-            CategoryFeature(
-                feature_type=CategoryFeatureType.核心技术,
-                feature_text="十二导联技术",
+            CategorySemantic(
+                aspect=CategorySemanticAspect.核心技术,
+                content="1.十二导联技术：十二导联同步采集。",
             ),
         ),
         embedding_status=CategoryEmbeddingStatus.NOT_DONE,

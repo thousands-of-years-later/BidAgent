@@ -120,6 +120,23 @@ async def test_put_document_maps_network_errors_to_storage_unavailable() -> None
 
 
 @pytest.mark.asyncio
+async def test_put_document_uses_explicit_bid_document_prefix() -> None:
+    client = FakeMinioClient()
+    storage = MinioObjectStorage(bucket_name=BUCKET_NAME, client=client)
+
+    object_key = await storage.put_document(
+        stream=io.BytesIO(PDF_CONTENT),
+        content_length=len(PDF_CONTENT),
+        file_hash=FILE_HASH,
+        file_format=DocumentFormat.PDF,
+        object_key_prefix="bid-documents",
+    )
+
+    assert object_key == f"bid-documents/aa/{FILE_HASH}.pdf"
+    assert client.put_calls[0][1] == object_key
+
+
+@pytest.mark.asyncio
 async def test_json_artifact_round_trip_uses_explicit_content_type() -> None:
     client = FakeMinioClient()
     storage = MinioObjectStorage(bucket_name=BUCKET_NAME, client=client)

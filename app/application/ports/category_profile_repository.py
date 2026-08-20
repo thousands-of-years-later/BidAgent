@@ -16,7 +16,7 @@ from app.domain.vector_index import CategoryEmbeddingWorkItem
 
 @runtime_checkable
 class CategoryProfileRepository(Protocol):
-    """类别当前数据、边界与 Elasticsearch 向量元数据的持久化端口。"""
+    """类别、边界及特征行内 Elasticsearch 生成元数据的持久化端口。"""
 
     async def create(self, data: CategoryProfileData) -> CategoryProfile: ...
 

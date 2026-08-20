@@ -40,13 +40,13 @@ class CategoryEmbeddingStatus(StrEnum):
     NOT_DONE = "NOT_DONE"
 
 
-class CategoryFeatureType(StrEnum):
-    """人工维护的五类语义特征；分类规则不再作为类别画像数据保存。"""
+class CategorySemanticAspect(StrEnum):
+    """类别与 Product 画像对齐的五类人工语义方面。"""
 
+    功能 = "功能"
     用途 = "用途"
     适用场景 = "适用场景"
     适用对象 = "适用对象"
-    功能 = "功能"
     核心技术 = "核心技术"
 
 
@@ -60,31 +60,31 @@ class BoundaryStatus(StrEnum):
 class CategoryVectorType(StrEnum):
     """一个类别固定生成并写入 Elasticsearch 的六类向量。"""
 
+    功能 = "功能"
     用途 = "用途"
     适用场景 = "适用场景"
     适用对象 = "适用对象"
-    功能 = "功能"
     核心技术 = "核心技术"
     综合画像 = "综合画像"
 
 
 REQUIRED_DONE_SEMANTIC_FEATURE_TYPES = frozenset(
     {
-        CategoryFeatureType.用途,
-        CategoryFeatureType.适用场景,
-        CategoryFeatureType.适用对象,
-        CategoryFeatureType.功能,
-        CategoryFeatureType.核心技术,
+        CategorySemanticAspect.功能,
+        CategorySemanticAspect.用途,
+        CategorySemanticAspect.适用场景,
+        CategorySemanticAspect.适用对象,
+        CategorySemanticAspect.核心技术,
     }
 )
 
-# 适用对象只用于候选召回；其事实已经进入综合画像，避免最终阶段重复计分。
+# Product 归类只比较双方同名的五类画像；综合画像不参与计分，避免与五类事实重复。
 CATEGORY_VECTOR_SCORE_WEIGHTS = {
-    CategoryVectorType.功能: Decimal("0.35"),
+    CategoryVectorType.功能: Decimal("0.30"),
     CategoryVectorType.用途: Decimal("0.25"),
-    CategoryVectorType.适用场景: Decimal("0.10"),
-    CategoryVectorType.核心技术: Decimal("0.15"),
-    CategoryVectorType.综合画像: Decimal("0.15"),
+    CategoryVectorType.适用场景: Decimal("0.15"),
+    CategoryVectorType.适用对象: Decimal("0.10"),
+    CategoryVectorType.核心技术: Decimal("0.20"),
 }
 
 
@@ -97,6 +97,19 @@ def normalize_category_text(value: str) -> str:
 def normalize_category_term(value: str) -> str:
     """生成数组去重及特征比较使用的大小写无关文本。"""
     return normalize_category_text(value).casefold()
+
+
+def normalize_category_semantic_content(value: str) -> str:
+    """规范化编号语义的每一行，同时保留换行以承载多条融合事实。"""
+    # NFKC 会将中文全角冒号转成半角；内容格式将其作为事实与描述的固定分隔符。
+    normalized = unicodedata.normalize("NFKC", value).replace(":", "：")
+    lines = tuple(
+        CATEGORY_TEXT_WHITESPACE_PATTERN.sub(" ", line).strip()
+        for line in normalized.splitlines()
+    )
+    if not lines or any(not line for line in lines):
+        raise ValueError("category semantic content must not contain blank lines")
+    return "\n".join(lines)
 
 
 def _normalize_unique_terms(values: tuple[str, ...]) -> tuple[str, ...]:
@@ -128,30 +141,18 @@ def _normalize_unique_display_values(values: tuple[str, ...]) -> tuple[str, ...]
     return tuple(normalized_values)
 
 
-class CategoryFeature(BaseModel):
-    """一条人工维护的语义特征，不承载正负向或硬排除分类规则。"""
+class CategorySemantic(BaseModel):
+    """类别某一语义方面的完整人工内容；每个方面只保存一条当前数据。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    feature_type: CategoryFeatureType
-    feature_text: str = Field(min_length=1)
-    description: str | None = None
+    aspect: CategorySemanticAspect
+    content: str = Field(min_length=1)
 
-    @field_validator("feature_text")
+    @field_validator("content")
     @classmethod
-    def normalize_feature_text(cls, value: str) -> str:
-        normalized = normalize_category_text(value)
-        if not normalized:
-            raise ValueError("feature text must not be blank")
-        return normalized
-
-    @field_validator("description")
-    @classmethod
-    def normalize_description(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = normalize_category_text(value)
-        return normalized or None
+    def normalize_content(cls, value: str) -> str:
+        return normalize_category_semantic_content(value)
 
 
 class CategoryProfileData(BaseModel):
@@ -166,7 +167,7 @@ class CategoryProfileData(BaseModel):
     keywords: tuple[str, ...] = ()
     search_boost_terms: tuple[str, ...] = ()
     status: CategoryStatus = CategoryStatus.NOT_DONE
-    features: tuple[CategoryFeature, ...] = ()
+    semantics: tuple[CategorySemantic, ...] = ()
 
     @field_validator("name", "definition")
     @classmethod
@@ -187,24 +188,21 @@ class CategoryProfileData(BaseModel):
 
     @model_validator(mode="after")
     def validate_profile_contract(self) -> Self:
-        """在落库前完成层级、特征去重和完成状态的完整性检查。"""
+        """在落库前完成层级、五类语义唯一性和完成状态完整性检查。"""
         if self.parent_id is None and self.category_level != 1:
             raise ValueError("root category level must be 1")
         if self.parent_id is not None and self.category_level == 1:
             raise ValueError("a level-1 category must not have a parent")
 
-        feature_keys = [
-            (feature.feature_type, normalize_category_term(feature.feature_text))
-            for feature in self.features
-        ]
-        if len(set(feature_keys)) != len(feature_keys):
-            raise ValueError("category features must be unique after normalization")
+        aspects = tuple(semantic.aspect for semantic in self.semantics)
+        if len(set(aspects)) != len(aspects):
+            raise ValueError("category semantics contain duplicate aspects")
 
         if self.status is CategoryStatus.DONE:
             if not self.definition:
                 raise ValueError("done category requires a definition")
-            present_types = {feature.feature_type for feature in self.features}
-            missing = REQUIRED_DONE_SEMANTIC_FEATURE_TYPES - present_types
+            present_aspects = set(aspects)
+            missing = REQUIRED_DONE_SEMANTIC_FEATURE_TYPES - present_aspects
             if missing:
                 missing_values = ", ".join(sorted(item.value for item in missing))
                 raise ValueError(
@@ -253,28 +251,17 @@ def build_category_vector_es_document_id(
 
 
 class CategoryBoundaryData(BaseModel):
-    """一对易混淆类别的最新边界说明，不再存储拆分的决策规则。"""
+    """一对易混淆类别的最新边界说明，只保存双方各自的特征。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     category_a_id: UUID
     category_b_id: UUID
-    key_difference: str = Field(min_length=1)
-    shared_features: tuple[str, ...] = ()
     category_a_features: tuple[str, ...] = ()
     category_b_features: tuple[str, ...] = ()
     status: BoundaryStatus = BoundaryStatus.NOT_DONE
 
-    @field_validator("key_difference")
-    @classmethod
-    def normalize_summary(cls, value: str) -> str:
-        normalized = normalize_category_text(value)
-        if not normalized:
-            raise ValueError("boundary summary must not be blank")
-        return normalized
-
     @field_validator(
-        "shared_features",
         "category_a_features",
         "category_b_features",
     )
@@ -340,69 +327,119 @@ class CategoryEmbeddingMetadata(BaseModel):
         return hashlib.sha256(self.source_text.encode("utf-8")).hexdigest()
 
 
-def _semantic_feature_texts(
+class CategoryEmbeddingSource(BaseModel):
+    """从类别特征表读取的一条当前向量原文，不包含任何生成结果。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    vector_type: CategoryVectorType
+    content: str = Field(min_length=1)
+
+    @field_validator("content")
+    @classmethod
+    def require_content(cls, value: str) -> str:
+        """拒绝首尾空白，确保哈希和向量严格对应数据库中的原始 content。"""
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("category embedding source content must not be blank")
+        if normalized != value:
+            raise ValueError(
+                "category embedding source content must not contain surrounding whitespace"
+            )
+        return value
+
+
+def validate_complete_embedding_source_set(
+    sources: tuple[CategoryEmbeddingSource, ...],
+) -> tuple[CategoryEmbeddingSource, ...]:
+    """确保完成类别恰好携带六条特征行，并按领域枚举固定顺序返回。"""
+    by_type: dict[CategoryVectorType, CategoryEmbeddingSource] = {}
+    for item in sources:
+        if item.vector_type in by_type:
+            raise ValueError("category embedding source set contains duplicate vector types")
+        by_type[item.vector_type] = item
+    if set(by_type) != set(CategoryVectorType):
+        raise ValueError(
+            "category embedding source set must contain the complete six vector types"
+        )
+    return tuple(by_type[vector_type] for vector_type in CategoryVectorType)
+
+
+def _semantic_content(
     profile: CategoryProfileData,
-    feature_type: CategoryFeatureType,
-) -> tuple[str, ...]:
-    """在内存中按规范化文本稳定排序，替代已删除的 sort_order 字段。"""
-    features = sorted(
-        (
-            feature
-            for feature in profile.features
-            if feature.feature_type is feature_type
-        ),
-        key=lambda feature: normalize_category_term(feature.feature_text),
+    aspect: CategorySemanticAspect,
+) -> str:
+    """读取某一方面唯一的完整内容，缺失或重复都不得生成类别向量。"""
+    matched = tuple(
+        semantic.content for semantic in profile.semantics if semantic.aspect is aspect
     )
-    return tuple(feature.feature_text for feature in features)
+    if len(matched) != 1:
+        raise ValueError(f"category semantic aspect {aspect.value} must appear once")
+    return matched[0]
 
 
-def _render_section(label: str, values: tuple[str, ...]) -> str:
-    """渲染非空语义段，缺失必需段时阻止生成不完整的类别向量。"""
-    if not values:
-        raise ValueError(f"embedding section {label} must not be empty")
-    return f"{label}：{'；'.join(values)}"
+def _render_section(label: str, content: str) -> str:
+    """以与 Product 画像一致的标签换行格式渲染单项语义。"""
+    return f"{label}：\n{content}"
+
+
+def build_category_composite_profile(profile: CategoryProfileData) -> str:
+    """按固定格式汇总类名、概述和五类语义，供数据库与 ES 共同复用。"""
+    if not profile.definition:
+        raise ValueError("category composite profile requires a definition")
+
+    功能文本 = _render_section(
+        CategorySemanticAspect.功能.value,
+        _semantic_content(profile, CategorySemanticAspect.功能),
+    )
+    用途文本 = _render_section(
+        CategorySemanticAspect.用途.value,
+        _semantic_content(profile, CategorySemanticAspect.用途),
+    )
+    场景文本 = _render_section(
+        CategorySemanticAspect.适用场景.value,
+        _semantic_content(profile, CategorySemanticAspect.适用场景),
+    )
+    对象文本 = _render_section(
+        CategorySemanticAspect.适用对象.value,
+        _semantic_content(profile, CategorySemanticAspect.适用对象),
+    )
+    技术文本 = _render_section(
+        CategorySemanticAspect.核心技术.value,
+        _semantic_content(profile, CategorySemanticAspect.核心技术),
+    )
+    return "\n".join(
+        (
+            f"类名：{profile.name}",
+            f"概述：{profile.definition}",
+            "5类语义画像：",
+            功能文本,
+            用途文本,
+            场景文本,
+            对象文本,
+            技术文本,
+        )
+    )
 
 
 def build_category_embedding_sources(
     profile: CategoryProfileData,
 ) -> dict[CategoryVectorType, str]:
-    """由当前人工类别数据生成六类确定性 Elasticsearch embedding 输入文本。"""
-    if not profile.definition:
-        raise ValueError("category embedding requires a definition")
-
-    类别身份文本 = "\n".join(
-        (
-            f"类别名称：{profile.name}",
-            f"类别定义：{profile.definition}",
-        )
-    )
-    用途集合 = _semantic_feature_texts(profile, CategoryFeatureType.用途)
-    场景集合 = _semantic_feature_texts(profile, CategoryFeatureType.适用场景)
-    对象集合 = _semantic_feature_texts(profile, CategoryFeatureType.适用对象)
-    功能集合 = _semantic_feature_texts(profile, CategoryFeatureType.功能)
-    技术集合 = _semantic_feature_texts(profile, CategoryFeatureType.核心技术)
-
-    用途文本 = _render_section("用途", 用途集合)
-    场景文本 = _render_section("适用场景", 场景集合)
-    对象文本 = _render_section("适用对象", 对象集合)
-    功能文本 = _render_section("功能", 功能集合)
-    技术文本 = _render_section("核心技术", 技术集合)
-    综合画像段落 = [
-        类别身份文本,
-        用途文本,
-        场景文本,
-        对象文本,
-        功能文本,
-        技术文本,
-    ]
+    """生成将被写入六条特征行的 content；该 content 也是唯一向量原文。"""
+    综合画像文本 = build_category_composite_profile(profile)
+    功能文本 = _semantic_content(profile, CategorySemanticAspect.功能)
+    用途文本 = _semantic_content(profile, CategorySemanticAspect.用途)
+    场景文本 = _semantic_content(profile, CategorySemanticAspect.适用场景)
+    对象文本 = _semantic_content(profile, CategorySemanticAspect.适用对象)
+    技术文本 = _semantic_content(profile, CategorySemanticAspect.核心技术)
 
     return {
+        CategoryVectorType.功能: 功能文本,
         CategoryVectorType.用途: 用途文本,
         CategoryVectorType.适用场景: 场景文本,
         CategoryVectorType.适用对象: 对象文本,
-        CategoryVectorType.功能: 功能文本,
         CategoryVectorType.核心技术: 技术文本,
-        CategoryVectorType.综合画像: "\n".join(综合画像段落),
+        CategoryVectorType.综合画像: 综合画像文本,
     }
 
 

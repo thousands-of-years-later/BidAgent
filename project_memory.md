@@ -193,3 +193,153 @@ Rerank 适配器调用 `{RERANK_BASE_URL}/reranks`，发送 `model/query/documen
 5. 新建或整体更新完成状态的类别会进入 `NOT_DONE` 向量任务；`DONE` 类别同步六类向量后写回 `DONE`。`NOT_DONE` 类别被同步器去激活后也写回 `DONE`，表示该去激活工作已经结束。
 6. 语义块新增或内容变化时写为 `NOT_DONE` 且清空 `error_code`；全部语义块均为 `DONE` 时产品聚合状态为 `DONE`，任一块未完成或永久失败时聚合状态为 `NOT_DONE`。
 7. Worker 仅领取 `NOT_DONE` 且错误码为空的记录。可重试外部错误释放租约并保持可领取；永久错误保持 `NOT_DONE`、写入错误码且清除租约，等待明确编辑或人工修复后重新入队。
+
+# 七大类文档同步设计
+
+## 设计方案
+
+`doc/7大类.md` 是七个心电一级类别的主表业务字段来源。同步以 `product_categories.name` 的唯一约束作为幂等键，只处理 `name`、`parent_id`、`category_level`、`definition`、`keywords`、`search_boost_terms`、`status` 与 `embedding_status`；保留系统生成的 `id`、`created_at`，不修改类别语义特征、类别边界、向量元数据或其他产品数据。数据库已升级至 `20260819_16`，文档和七条数据均使用当前两值枚举 `NOT_DONE`，不再保留旧的 `DRAFT` 或 `DIRTY` 值。
+
+当任一业务字段与文档不同时，同步在同一事务内递增 `embedding_generation`、清空向量租约并更新 `updated_at`，使后续向量任务不会将旧定义声明为当前内容。全部文档字段已经一致时不写入，重复执行不会新增记录或再次改变时间戳、代次。
+
+## 运行逻辑流程
+
+1. 读取 Markdown 的七张字段表，校验每张表的必填字段、根类别 `parent_id=NULL`、`category_level=1`、关键词列表格式、名称唯一性以及 `NOT_DONE` 两值状态。
+2. 连接 PostgreSQL 后先核对 Alembic 版本和 `product_categories` 必要列，再按七个名称只读比较文档与数据库；缺行、额外行或任一字段差异均会作为明确校验结果输出。
+3. 从旧数据库升级时，Alembic 先执行 `20260819_15` 删除废弃的类别特征权重列，再执行 `20260819_16`；后者在事务内把 `DRAFT`、`DIRTY` 等旧状态映射为 `NOT_DONE` 并建立只允许 `DONE`、`NOT_DONE` 的数据库约束。
+4. 实际同步设置有限的锁和语句超时，在单个事务中 `FOR UPDATE` 锁定七条目标记录。锁定集合、记录数或数据库版本不符合预期时抛出异常并整体回滚。
+5. 对存在差异的行使用绑定参数更新文档字段、递增代次、清空租约并写入系统时间；随后仍在提交前重新读取并逐字段比对。任何比对失败都会回滚，只有七行全部一致才提交。
+6. 提交后再次执行只读一致性校验。DBeaver 通过当前连接查看 `product_categories` 表即可看到七条具有稳定 UUID、文档定义、关键词、检索增强词及 `NOT_DONE` 状态的记录。
+
+# 七大类语义特征文档入库设计
+
+## 设计方案
+
+`doc/7大类语义特征.md` 是七个一级类别的人工语义特征权威来源。每条事实由类别名称、`feature_type`、`feature_text` 和 `description` 四元组唯一确定；当前文档共定义 7 个类别、109 条记录，并且每个类别均覆盖用途、适用场景、适用对象、功能和核心技术五种类型。入库校验必须逐字比较四元组，不能仅按记录数或特征文本判定成功，以避免描述内容和中文标点发生无声漂移。
+
+本次数据库已处于 `20260819_16`，且七类的类别、109 条特征及用于向量原文的特征类型和文本均已存在。发现的差异只限 3 条 `description` 的中英文标点；描述不参与类别六类向量源文本生成，因此使用单一 PostgreSQL 事务仅修正这 3 条的描述和 `updated_at`，不改变类别主数据、特征 ID、边界、向量元数据、同步状态或同步代次。
+
+## 运行逻辑流程
+
+1. 解析 Markdown 标题和表格，取得文档四元组并验证类别数为 7、特征数为 109。
+2. 只读查询 `product_categories` 与 `product_category_features`，按四元组集合逐项比对；缺行、重复行、类型或文本差异以及描述标点差异都会被视为失败。
+3. 仅在已验证的差异行上，以类别名称、特征类型和特征文本作为精确条件，在一个事务中更新描述和 `updated_at`；受影响行数必须与差异数一致，否则事务报错而不提交。
+4. 提交后运行集成测试，重新读取数据库并与 Markdown 四元组集合作严格相等比较；只有 7 类、109 条记录全部一致时验收通过。
+
+# Category 五类聚合语义设计
+
+## 设计方案
+
+`product_category_features` 保留物理表名和 `category_id` 外键，但其业务语义收敛为 Category 的五类当前语义，而不是可无限追加的特征明细。每个 Category 对“功能、用途、适用场景、适用对象、核心技术”五个 `aspect` 各保存一条不可为空的 `content`，以 `(category_id, aspect)` 唯一约束和领域完整性校验保证一类一行。五类方面的名称和固定顺序与 `product_profile_features` 保持一致；Category 没有 Product 画像的来源证据和未知标记，因此不伪造 `has_content` 或证据字段。
+
+`content` 无损融合旧的 `feature_text` 和 `description`：同一方面的旧记录按 `feature_text` 的 C 排序及 UUID 打破并列，逐行写成 `1.feature_text：description`、`2.feature_text：description`；描述为空时仅保留 `序号.feature_text`。换行是内容契约的一部分，领域层逐行折叠普通空白、拒绝空行并统一中文冒号。七大类 Markdown 同步改为每类五行，以 `<br>` 表示数据库内容中的换行，供集成测试逐字验收。
+
+迁移 `20260819_17` 在事务中先拒绝缺少任一方面或 `feature_text` 为空的历史 Category，再新增 `content`、聚合每组并仅保留一个稳定记录、删除旧 `feature_text`/`description`，最后建立 `aspect` 检查、内容非空检查、唯一约束和新索引。由于 description 现在进入六类类别向量原文，迁移删除可重建的类别向量元数据、递增所有 Category 的向量代次、清空租约与错误码并置为 `NOT_DONE`；任何迁移前延迟返回的 Worker 均无法写回当前代次。降级只能把完整 content 保留为旧 `feature_text` 并将 description 置空，绝不伪造无法可靠恢复的拆分边界。
+
+## 运行逻辑流程
+
+1. 管理端或仓储创建、更新 DONE Category 时，领域层要求正好五个不同的 aspect 和非空编号 content；仓储在一个短事务中整体替换五行语义、递增 embedding generation、清空租约和错误码，并将向量同步置为 `NOT_DONE`。
+2. Category Embedding Worker 领取任务时读取这五条 current content；领域函数按方面生成五个标签加换行的原文，以及包含类别身份和五项内容的综合画像。缺失或重复方面的历史数据被错误码隔离，不能猜测为可向量化内容。
+3. Worker 批量生成六个向量并以 Category ID、中文向量类型和当前 generation 写入稳定 Elasticsearch 文档；写回 PostgreSQL 时再次根据五项 current content 构建并核对 source text，防止旧语义或旧租约覆盖当前元数据。
+4. 已升级数据库中的七个预置 Category 由 109 条旧特征收敛为 35 条语义；集成测试读取 `aspect/content`，将文档中的 `<br>` 还原为换行后逐字比较，只有全部五类方面和编号内容一致才通过。
+
+# Category 综合画像持久化设计
+
+## 设计方案
+
+`product_category_features` 在五类人工语义之外新增每个 Category 唯一的 `aspect='综合画像'` 派生行，仍复用现有 `content`、`(category_id, aspect)` 唯一约束和非空约束，不新增冗余列。综合画像不是第六个人工输入：`CategoryProfileData.semantics` 和 Product 对齐契约仍只接受功能、用途、适用场景、适用对象、核心技术五类；仓储仅在类别定义和五类语义全部完整时确定性生成综合画像，资料不完整的 `NOT_DONE` Category 不写占位内容，也不把未知事实伪装成完整画像。
+
+综合画像固定写为 `类名：{name}`、`概述：{definition}`、`5类语义画像：`，随后按功能、用途、适用场景、适用对象、核心技术顺序拼接五个“标签加换行内容”段。领域 `build_category_composite_profile` 是该格式的唯一构造入口，数据库第六行和 Elasticsearch 的 `综合画像` source text 共同复用它；类别名称、定义或任一语义变化时，仓储在整体替换事务中删除旧六行并重新生成，避免派生内容与五类事实漂移。读取领域画像时只加载五类人工语义，使现有调用方无需提交或消费冗余的第六个人工字段。
+
+迁移 `20260820_18` 先把 `aspect` CHECK 放宽为五类人工语义加综合画像，再为定义非空且恰有五类语义的历史 Category 回填第六行。综合画像格式改变了类别总向量原文，因此迁移在同一 PostgreSQL 事务内删除 `product_category_embeddings` 可重建元数据、递增所有类别的 embedding generation、清除租约和错误码并置为 `NOT_DONE`；数据库事务不操作 Elasticsearch，旧外部投影必须结合 PostgreSQL 当前 generation、状态和元数据判断为无效。降级先删除综合画像行并恢复五类约束，同时再次使类别向量元数据失效。
+
+## 运行逻辑流程
+
+1. 创建或整体更新 Category 时，领域层先规范化名称、定义和五类语义，并继续对 `DONE` 状态执行非空定义、五类齐全及方面唯一性校验。
+2. 仓储在 Category 主表写入成功后构造五类人工语义 ORM 行；若定义和五类方面完整，则调用同一领域函数追加唯一综合画像行，六行在一个事务中共同提交，任何约束或数据库异常都会整体回滚。
+3. `NOT_DONE` Category 缺少定义或任一方面时只保存已有人工事实，不生成综合画像；后续通过正式更新流程补齐资料后，整体替换事务自动生成第六行并把向量状态恢复为待同步。
+4. Category Embedding Worker 领取时，仓储只把五类人工语义还原为 `CategoryProfile`，领域函数再用当前名称、定义和五类内容构造与数据库综合画像完全相同的 ES 原文；旧租约受递增后的 generation 和 owner 校验阻止写回。
+5. 本地数据库升级至 `20260820_18` 后，七个预置 Category 由 35 行变为 42 行。集成测试分别逐字核对 35 行文档人工语义和 7 行按当前名称、定义及固定顺序生成的综合画像，并验证创建、更新、资料补齐与唯一行行为。
+
+# Category 特征与向量元数据融合设计
+
+## 设计方案
+
+`product_category_features` 是 Category 六类向量原文的唯一 PostgreSQL 来源：功能、用途、适用场景、适用对象、核心技术和综合画像各占一行，`content` 直接作为对应 Elasticsearch 文档和 embedding 请求的 `source_text`。五类人工语义不再额外拼接“方面标签 + 换行”；综合画像仍保留自身完整的类名、概述和五类带标签汇总格式。领域 `CategoryEmbeddingSource` 拒绝空内容、首尾空白、重复类型和不完整集合，防止读取数据库后静默改写原文或把缺失事实当作可向量化内容。
+
+原 `product_category_embeddings` 表被删除。每条特征行新增可空的 `embedding_source_hash`、`embedding_model_name` 和 `embedding_dimension`，只保存该行当前 Elasticsearch 向量的可审计生成元数据，不在 PostgreSQL 保存向量值或重复 `source_text`。数据库 CHECK 要求三列同时为空或同时非空，并固定 SHA-256 长度、`text-embedding-v4` 模型和 1024 维度。类别级 `embedding_status`、`embedding_error_code`、`embedding_generation`、lease owner 和 lease deadline 继续保留在 `product_categories`，因为一次任务必须以同一 generation 原子完成六行，而不是让六条特征分别竞争任务。
+
+迁移 `20260820_19` 在一个 PostgreSQL 事务内增加融合列及约束、删除旧表，并递增全部 Category 的 embedding generation、清空错误码和租约、置为 `NOT_DONE`。这会使标签包装格式生成的旧 Elasticsearch 向量全部失效，后续 Worker 使用纯 `content` 幂等覆盖稳定文档 ID。降级只恢复空的旧元数据表并删除融合列，同时再次递增代次使外部投影失效；可重建元数据不以虚构历史记录恢复。新旧 ORM 不能混合运行，部署迁移前必须停止仍访问旧表的 Worker 和应用实例。
+
+## 运行逻辑流程
+
+1. 创建或整体更新 Category 时，仓储写入五类人工语义，并在事实完整时追加综合画像；六行的融合元数据均初始化为空。更新同时递增类别 generation、清空错误码与租约并置为待同步，旧 Worker 即使延迟返回也不能通过 generation 校验。
+2. Worker 使用 `FOR UPDATE SKIP LOCKED` 领取 Category。仓储先还原类别领域快照；若类别为 `DONE`，再直接读取六条特征行并校验类型完整性、内容非空及无首尾空白。只有主体和六条来源均合法时才写入租约并返回 `CategoryEmbeddingWorkItem`；损坏记录写入永久错误码后继续扫描，不阻塞后续任务。非完成类别不要求六条来源，只执行旧 ES 文档去激活。
+3. `SyncCategoryEmbeddingHandler` 严格按工作项中的六条 `content` 调用 embedding 服务，不再根据 Category 主表重新构造来源。它以稳定的 Category ID 和中文向量类型生成 ES 文档 ID，写入相同原文、SHA-256、当前 generation 和向量；数量不匹配、超时、可重试错误及永久错误继续沿用有界错误分流。
+4. ES 六条写入全部成功后，仓储重新锁定 Category 和六条特征行，核对 worker、generation、类别状态以及每条回写 `source_text` 与当前 `content` 完全一致。校验通过后在同一事务中写入六行 hash、模型、维度，清空租约和错误码，并把类别 embedding 状态置为 `DONE`；任一来源缺失、篡改或租约陈旧都会整体拒绝，不产生部分 READY 元数据。
+5. 永久同步失败会保留 Category 的 `NOT_DONE + embedding_error_code` 证据并清空全部特征生成元数据；可重试失败只释放当前租约。非完成类别的 ES 去激活成功后同样清空特征元数据并把同步状态置为 `DONE`，表示外部去激活工作已结束，而不是表示该类别可用于检索。
+
+# 类易混边界精简与文档回写设计
+
+## 设计方案
+
+`product_category_boundaries` 的业务事实收敛为 `category_a_features` 与 `category_b_features`：分别描述一对易混类别在各自方向的识别特征。`key_difference` 与 `shared_features` 已从领域模型、SQLAlchemy 实体和数据库表永久移除，旧调用方携带任一字段时由 `CategoryBoundaryData(extra="forbid")` 明确拒绝，避免静默丢弃。类别对仍以 UUID 升序规范化；若调用方或文档提供的业务 A/B 顺序与 UUID 顺序相反，领域层和迁移层都必须同步交换两侧数组，确保特征永远属于正确类别。
+
+`doc/7个类的易混类别边界.md` 是 7 个预置类别 9 个易混对的权威特征来源。迁移 `20260820_20` 在同一 PostgreSQL 事务内先验证全部 7 个类别名称可解析且当前不存在文档外的边界行，再删除两个废弃列，并以 `(category_a_id, category_b_id)` 唯一键幂等写入附件中的 9 组数组。既有行保留 ID、创建时间和状态；只有两侧特征变化时才更新 `updated_at`。缺失的受控行使用由规范化 UUID 对确定的稳定 MD5 UUID 创建并标记 `DONE`。
+
+升级会破坏被删除列的历史数据，因此降级仅在表中恰好保留这 9 条受控边界时允许执行。迁移内携带迁移前文档的关键差异、共有特征和两侧数组作为可验证历史事实；降级先恢复可空结构、写回这些事实，再收紧为非空。任何额外或未知边界都会使升级或降级显式失败并回滚，不会对无法解释的数据执行有损变更。
+
+## 运行逻辑流程
+
+1. 调用方构造 `CategoryBoundaryData` 时只传入两个类别 UUID、两侧特征和 `DONE/NOT_DONE` 状态；领域层标准化特征文本、去重并对 UUID 反向的类别对交换两侧数组。
+2. 仓储在短事务中确认两个类别均存在，按规范化类别对加锁；不存在则创建，存在则整体覆盖两侧特征和状态，随后读取为相同的领域快照。
+3. 数据库升级时，Alembic 先校验附件涉及的 7 个类别已存在且所有现存边界均属于 9 个受控名称对；校验失败时事务回滚，表结构和数据均不改变。
+4. 校验成功后，迁移删除 `key_difference` 与 `shared_features`，由文档名称解析 UUID，以 UUID 升序产生实际 A/B 方向后对 9 个类别对执行 upsert。特征内容未变化的行不更新，重复执行不会产生重复边界或无意义的时间戳变化。
+5. 集成测试解析 Markdown，并按类别名称而非文档显示顺序读取数据库，逐项验证两列已删除、9 个边界均为 `DONE`、UUID 对合法且每一侧特征数组逐字相等。
+
+# Product 七大类归属判定设计
+
+## 设计方案
+
+Product 分类只使用“功能、用途、适用场景、适用对象、核心技术”五个同名画像，综合画像不参与评分。五项权重分别为 `0.30 / 0.25 / 0.15 / 0.10 / 0.20`，运行时配置必须五项齐全、均为正数且十进制总和严格等于 1。Elasticsearch cosine kNN 的 `_score` 按 `(2 * _score) - 1` 还原为 `[-1,1]` 原始相似度，每个 Category 保存五项相似度、权重和贡献，最终分数按 Category 汇总并以总分降序、UUID 升序稳定排序。候选集合固定为七个预置一级类别；Product 五向量和 Category 三十五向量都必须与 PostgreSQL 当前文档 ID、类型、source hash、generation、模型及维度完全一致，缺少、重复或过期命中不能在不完整集合上评分。
+
+决策顺序不可交换：任一 Product 画像 `has_content=false` 直接人工复核；Top1 `< 0.60` 记录低分运行后人工复核；Top1 与 Top2 分差 `> 0.05` 直接归为 Top1；分差 `<= 0.05` 才查询双方 `DONE` 易混边界。边界按 UUID 规范化 A/B 保存，调用 LLM 时使用边界实际 A/B 类别名称和对应侧特征，不能把 Top1/Top2 排名误当成边界方向。无有效边界、混合检索没有合格证据、或 LLM 返回 `UNKNOWN` 分别保存独立人工原因。LLM 只能返回当前两个完整类名之一或 `UNKNOWN`；选择类别必须引用本次最多五条 RAG 白名单原文 ID，第三类别、证据越界、重复或空证据、空白和截断 JSON 都是技术契约失败，不伪装为语义 UNKNOWN。
+
+迁移 `20260820_21` 新增每 Product 唯一的 `product_category_classification_analyses` 当前任务、不可变的 `product_category_classification_runs` 机器运行历史和追加式 `product_category_human_reviews` 人工复核历史。当前任务保存状态、机器与最终结论、类别、来源、人工原因、技术失败阶段、版本、运行次数、尝试次数、租约和 ES 投影状态；机器运行保存 Product 与七类指纹、权重和阈值快照、三十五项评分贡献、七类总分、Top1/Top2、边界快照、RAG 证据及 LLM 模型和 Prompt 版本。新 Product 在创建事务中幂等补建 `QUEUED` 任务，旧 Product 由迁移回填。机器或人工写入 CATEGORY 时在同一 PostgreSQL 事务从当前 Category 读取真实层级并更新 `products.category_id/category_level`；人工 OTHER 保留最终审计结论但将这两个 Product 字段置空。
+
+Product 原文或画像失效时，同一事务撤销当前 Product 类别并重置分类任务，旧机器运行与人工历史不删除。七类画像发生实质变化时全量撤销当前分类；边界发生实质变化时只撤销最近 Top1/Top2 为该无序类别对的任务；幂等保存不触发重判。远程处理结束写回前再次核对租约 owner、分析版本、Product 画像指纹、七类向量指纹以及本次实际使用的边界完整快照，任何并发变化都拒绝旧结果并重新排队。PostgreSQL 是类别关联权威源，两个 Product ES 索引中的冗余 `category_id` 使用独立 `NOT_DONE/DONE` 状态异步同步；更新脚本要求每个当前文档 ID 的 product ID、source hash 和 generation 与领取快照完全一致，不一致时保留 `NOT_DONE` 重试，绝不覆盖新向量。
+
+分类 Worker 使用 `FOR UPDATE SKIP LOCKED`、owner、租约和心跳，只有 Product Profile 为 `READY`、五项画像及元数据完整、七个预置类别均为 `DONE` 且三十五条当前向量元数据完整时才领取。远程 ES、Embedding、Rerank 和 DeepSeek 调用均发生在领取事务提交之后，并沿用显式超时和有界退避。传输、限流、非法响应或快照错误进入带失败阶段和受限错误码的 `FAILED`，仅技术失败允许 retry；缺画像、低分、缺边界、无可靠 RAG 和 LLM UNKNOWN 进入 `NEEDS_HUMAN_REVIEW`，不能通过 retry 绕过人工结论。
+
+## 运行逻辑流程
+
+1. 部署 `20260820_21` 后，已有 Product 获得唯一 `QUEUED` 分类任务；新 Product 由 Product 仓储在创建事务内补建。启动 Worker 前配置五项权重、`0.60` 分数阈值、`0.05` 易混分差、RAG top10/top5 与 `0.30/0.20` 阈值，以及轮询、租约和心跳；配置启动校验权重总和、数值范围、Rerank 数量不超过召回数量且心跳小于租约。
+2. Worker 跳锁领取最早可执行任务，在短事务内加载 Product、五项画像、当前全文语义块、五项 Product 向量元数据、七类三十五条向量元数据和当前 `DONE` 边界，计算 Product 与类别指纹，写入 owner、lease、attempt 和新版本后提交事务。
+3. 若五项画像中任一 `has_content=false`，仓储重新核对当前快照后清空 Product 类别，写入 `INCOMPLETE_PRODUCT_PROFILE` 并进入人工复核，不访问 ES 或 LLM。
+4. 对完整画像，ES 先通过 `_mget` 读取五个稳定 Product 画像文档并逐字段核对，再用一次 `_msearch` 发出五个同类型 kNN，每路过滤七个允许文档 ID、相同画像类型和活动状态，且每路必须返回当前七类完整集合。应用还原 cosine，计算七类五项贡献与总分并产生稳定 Top1/Top2。
+5. Top1 低于阈值时保存完整低分运行并进入人工；分差大于阈值时以 `KNN_TOP1` 保存机器 CATEGORY，并在同一 PostgreSQL 事务更新 Product 类别和层级。阈值相等时继续处理，分差相等时进入易混边界分支。
+6. 易混分支按无序 Top1/Top2 找当前 `DONE` 边界。无边界时保存 `MISSING_BOUNDARY`。有边界时以边界 A/B 的真实类名和对应侧特征构造同一查询，Embedding 生成查询向量，当前 Product 原文索引分别执行 BM25 top10 与 kNN top10，按文档 ID 合并，并继续核对原文 hash 和 generation。
+7. 合并候选交给 Rerank，取前五并过滤低于 `0.20` 的结果。没有证据时保存 `INSUFFICIENT_RAG_EVIDENCE`；有证据时只把 Product 名称、型号、两侧边界以及白名单原文交给 DeepSeek。适配器严格验证二选一类别与证据 ID，类别结论以 `BOUNDARY_LLM` 写回，`UNKNOWN` 以 `LLM_UNKNOWN` 进入人工。
+8. 每次机器运行写入前，仓储重新锁定当前任务和 Product，复核 owner、版本、两个输入指纹及使用过的边界快照；验证通过后追加运行历史并原子更新当前任务和 Product。画像、类别或边界并发变化时撤销类别、递增版本并拒绝旧结果，旧远程结果不能覆盖新快照。
+9. 人工接口只接受当前 `NEEDS_HUMAN_REVIEW` 的 `analysis_version`。选择七类之一时核对类别属于当前七个 `DONE` 一级类别并读取真实层级；选择 OTHER 时保存追加历史和最终 OTHER，但 Product 类别及层级保持为空。并发旧版本、已失效画像、无效类别和非待复核状态均返回冲突。
+10. 分类或人工事务提交后把 ES 投影标记为 `NOT_DONE`。Worker 没有可分类任务时领取一个待同步投影，对 Product 原文和画像 write alias 分别执行条件 `_update_by_query`；只有全部当前文档均按 ID、Product、hash、generation 更新成功才以相同分析版本把投影置为 `DONE`，失败或并发变化保留待同步状态。
+11. `GET /api/v1/products/{product_id}/category-classification` 返回当前任务和最近机器运行，history 接口有界分页返回机器及人工历史；human-review 提交人工结论；retry 仅重新排队 `FAILED` 技术任务。这四个接口均注册到 FastAPI OpenAPI，由 Scalar 作为唯一交互式文档入口展示。
+
+# 招标文件与器械参数文件统一上传设计
+
+## 设计方案
+
+`POST /api/v1/bid-documents` 是招标文件与器械参数文件共用的单文件上传入口，只接收 PDF 或 DOCX 文件，不要求调用方预先选择业务类型。新表 `bid_documents` 独立保存文件 ID、规范化文件名、格式、SHA-256、统一文件名版本、上传时间、可空页数、MinIO 对象键和可空 `document_type`。`BidDocumentType` 只允许 `TENDER_DOCUMENT` 与 `DEVICE_PARAMETER_DOCUMENT`；本期没有解析能力，上传时必须保存 `NULL`，不得依据文件名或内容猜测类型，也不创建解析任务。
+
+产品文档和投标输入文档复用 `DocumentUploadValidator` 的扩展名、媒体类型、PDF 签名、DOCX 必需 ZIP 成员、空文件、大小与 SHA-256 流式校验。产品上传的公开契约保持不变。投标输入对象使用独立 `bid-documents/` 内容寻址前缀，避免清理 `ori-documents/` 产品对象时误删；两个上传入口分别配置最大字节数和读取分块大小，默认均为 100 MiB 与 1 MiB。
+
+版本和幂等键在类型尚未识别时只能是规范化文件名：同名同 SHA-256 返回既有记录和 HTTP 200，同名内容变化在 PostgreSQL advisory lock 保护下创建下一版本并返回 HTTP 201。`(file_name, version)` 由数据库唯一约束兜底，类型后续回填不改变历史版本。PostgreSQL 是元数据权威源；MinIO 失败时不写元数据，数据库写入失败时允许留下确定性哈希对象，后续重试可安全覆盖或复用，不伪造跨资源事务。
+
+## 运行逻辑流程
+
+1. FastAPI 接收一个 multipart `file`，共享校验器剥离客户端路径、核对文件名长度与 PDF/DOCX 媒体类型，再按配置分块读取文件，限制总字节数并计算 SHA-256。
+2. PDF 必须以 `%PDF-` 开头；DOCX 只读取 ZIP 目录并确认 `[Content_Types].xml`、`_rels/.rels` 与 `word/document.xml` 存在，不解压用户内容。校验结束后文件流复位到开头。
+3. 用例按 `bid-document:{file_name}` 获取 PostgreSQL 事务级 advisory lock，查询同名同哈希记录；存在则直接返回原 ID、版本和 `document_type=null`，不重复访问 MinIO。
+4. 新内容在锁内读取同名最高版本并分配 `1` 或下一整数，把源字节流写入 `bid-documents/{hash前两位}/{sha256}.{pdf|docx}`，随后在同一数据库事务新增 `bid_documents` 元数据。
+5. HTTP 响应对新版本返回 201、幂等重试返回 200；两者都返回完整上传元数据和“等待后续类型识别与解析”提示，不包含 `analysis_id`、分析状态或 Worker 任务信息。
+6. Alembic `20260820_22` 创建可空类型列、两值检查约束、正版本与非负页数约束、文件名版本唯一约束和文件名哈希索引；降级只删除该新表，不影响产品文档、产品解析任务或 MinIO 对象。

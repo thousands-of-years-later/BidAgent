@@ -15,14 +15,27 @@ from app.application.classify_product_model_scope import (
     RetryProductModelScopeAnalysisHandler,
 )
 from app.application.ingest_document import UploadProductDocumentHandler
+from app.application.ingest_bid_document import UploadBidDocumentHandler
+from app.application.classify_product_category import (
+    GetProductCategoryClassificationHandler,
+    GetProductCategoryClassificationHistoryHandler,
+    ReviewProductCategoryClassificationHandler,
+    RetryProductCategoryClassificationHandler,
+)
 from app.infrastructure.db.repositories.ori_document_repository import (
     SqlAlchemyOriDocumentRepository,
+)
+from app.infrastructure.db.repositories.bid_document_repository import (
+    SqlAlchemyBidDocumentRepository,
 )
 from app.infrastructure.db.repositories.product_scope_analysis_repository import (
     SqlAlchemyProductScopeAnalysisRepository,
 )
 from app.infrastructure.db.repositories.product_model_scope_analysis_repository import (
     SqlAlchemyProductModelScopeAnalysisRepository,
+)
+from app.infrastructure.db.repositories.product_category_classification_repository import (
+    SqlAlchemyProductCategoryClassificationRepository,
 )
 from app.infrastructure.db.session import get_database_session
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
@@ -42,6 +55,19 @@ def get_upload_product_document_handler(
         object_storage=build_minio_object_storage(settings),
         max_upload_size_bytes=settings.product_document_max_upload_size_bytes,
         upload_chunk_size_bytes=settings.product_document_upload_chunk_size_bytes,
+    )
+
+
+def get_upload_bid_document_handler(
+    session: AsyncSession = Depends(get_database_session),
+    settings: Settings = Depends(get_settings),
+) -> UploadBidDocumentHandler:
+    """组装只持久化源文件、不启动解析任务的投标输入上传用例。"""
+    return UploadBidDocumentHandler(
+        repository=SqlAlchemyBidDocumentRepository(session),
+        object_storage=build_minio_object_storage(settings),
+        max_upload_size_bytes=settings.bid_document_max_upload_size_bytes,
+        upload_chunk_size_bytes=settings.bid_document_upload_chunk_size_bytes,
     )
 
 
@@ -110,3 +136,19 @@ def get_product_model_scope_result_download_handler(
         SqlAlchemyProductModelScopeAnalysisRepository(session),
         artifact_store,
     )
+
+
+def get_product_category_classification_query_handler(session: AsyncSession = Depends(get_database_session)) -> GetProductCategoryClassificationHandler:
+    return GetProductCategoryClassificationHandler(SqlAlchemyProductCategoryClassificationRepository(session))
+
+
+def get_product_category_classification_history_handler(session: AsyncSession = Depends(get_database_session)) -> GetProductCategoryClassificationHistoryHandler:
+    return GetProductCategoryClassificationHistoryHandler(SqlAlchemyProductCategoryClassificationRepository(session))
+
+
+def get_product_category_classification_review_handler(session: AsyncSession = Depends(get_database_session)) -> ReviewProductCategoryClassificationHandler:
+    return ReviewProductCategoryClassificationHandler(SqlAlchemyProductCategoryClassificationRepository(session))
+
+
+def get_product_category_classification_retry_handler(session: AsyncSession = Depends(get_database_session)) -> RetryProductCategoryClassificationHandler:
+    return RetryProductCategoryClassificationHandler(SqlAlchemyProductCategoryClassificationRepository(session))

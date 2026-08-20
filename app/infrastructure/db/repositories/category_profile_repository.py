@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, or_, select, update as sql_update
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import ValidationError
@@ -15,19 +14,22 @@ from app.domain.category_profile import (
     CategoryBoundary,
     CategoryBoundaryData,
     CategoryEmbeddingMetadata,
+    CategoryEmbeddingSource,
     CategoryEmbeddingStatus,
-    CategoryFeature,
-    CategoryFeatureType,
+    CategorySemantic,
+    CategorySemanticAspect,
     CategoryProfile,
     CategoryProfileData,
     CategoryStatus,
-    build_category_embedding_sources,
+    CategoryVectorType,
+    REQUIRED_DONE_SEMANTIC_FEATURE_TYPES,
+    build_category_composite_profile,
     normalize_category_text,
+    validate_complete_embedding_source_set,
     validate_complete_embedding_metadata_set,
 )
 from app.infrastructure.db.models.category_profile import (
     ProductCategoryBoundaryModel,
-    ProductCategoryEmbeddingModel,
     ProductCategoryFeatureModel,
     ProductCategoryModel,
 )
@@ -38,6 +40,10 @@ from app.shared.constants import (
     EMBEDDING_LEASE_OWNER_MAX_LENGTH,
     INITIAL_EMBEDDING_GENERATION,
 )
+from app.infrastructure.db.repositories.product_category_classification_repository import (
+    invalidate_all_product_category_analyses_locked,
+    invalidate_boundary_pair_analyses_locked,
+)
 
 
 CATEGORY_LEVEL_INCREMENT = 1
@@ -45,7 +51,7 @@ CATEGORY_EMBEDDING_PERMANENT_FAILURE_ERROR_CODE = "CATEGORY_EMBEDDING_PERMANENT_
 
 
 class SqlAlchemyCategoryProfileRepository:
-    """以短事务保存人工类别最新数据和 Elasticsearch 向量元数据。"""
+    """以短事务保存人工类别、特征内容和同一行内的向量生成元数据。"""
 
     def __init__(
         self,
@@ -81,15 +87,15 @@ class SqlAlchemyCategoryProfileRepository:
                     **self._category_values(data),
                 )
                 self._session.add(model)
-                # 主表必须先 flush，后续批量特征写入才能满足外键约束。
+                # 主表必须先 flush，后续五类语义及派生画像写入才能满足外键约束。
                 await self._session.flush()
                 self._session.add_all(
-                    self._feature_models(category_id, data.features, timestamp)
+                    self._feature_models(category_id, data, timestamp)
                 )
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category profile creation failed") from error
-        return self._to_profile(model, data.features)
+        return self._to_profile(model, data.semantics)
 
     async def get_by_id(self, category_id: UUID) -> CategoryProfile | None:
         """按主键读取类别当前快照及其当前语义特征。"""
@@ -119,6 +125,10 @@ class SqlAlchemyCategoryProfileRepository:
                 if model is None:
                     raise InvalidCategoryProfileError("Category does not exist")
                 await self._validate_parent(data, category_id=category_id)
+                current_semantics = await self._load_semantics(category_id)
+                current_profile = self._to_profile(model, current_semantics)
+                if current_profile.data == data:
+                    return current_profile
                 for key, value in self._category_values(data).items():
                     setattr(model, key, value)
                 model.embedding_status = CategoryEmbeddingStatus.NOT_DONE.value
@@ -128,19 +138,23 @@ class SqlAlchemyCategoryProfileRepository:
                 model.embedding_lease_until = None
                 model.updated_at = timestamp
 
-                # 类别画像仅保存最新特征；删除旧集合后写入完整新集合。
+                # 五类人工语义和派生综合画像必须整体替换，避免冗余内容发生漂移。
                 await self._session.execute(
                     delete(ProductCategoryFeatureModel).where(
                         ProductCategoryFeatureModel.category_id == category_id
                     )
                 )
                 self._session.add_all(
-                    self._feature_models(category_id, data.features, timestamp)
+                    self._feature_models(category_id, data, timestamp)
                 )
                 await self._session.flush()
+                await invalidate_all_product_category_analyses_locked(
+                    self._session,
+                    timestamp,
+                )
         except SQLAlchemyError as error:
             raise PersistenceError("Category profile update failed") from error
-        return self._to_profile(model, data.features)
+        return self._to_profile(model, data.semantics)
 
     async def save_boundary(
         self,
@@ -186,11 +200,26 @@ class SqlAlchemyCategoryProfileRepository:
                         **self._boundary_values(data),
                     )
                     self._session.add(model)
+                    boundary_changed = True
                 else:
-                    for key, value in self._boundary_values(data).items():
+                    requested_values = self._boundary_values(data)
+                    boundary_changed = any(
+                        getattr(model, key) != value
+                        for key, value in requested_values.items()
+                    )
+                    if not boundary_changed:
+                        return self._to_boundary(model)
+                    for key, value in requested_values.items():
                         setattr(model, key, value)
                     model.updated_at = timestamp
                 await self._session.flush()
+                if boundary_changed:
+                    await invalidate_boundary_pair_analyses_locked(
+                        self._session,
+                        data.category_a_id,
+                        data.category_b_id,
+                        timestamp,
+                    )
         except SQLAlchemyError as error:
             raise PersistenceError("Category boundary save failed") from error
         return self._to_boundary(model)
@@ -225,7 +254,7 @@ class SqlAlchemyCategoryProfileRepository:
         worker_id: str | None = None,
         generation: int | None = None,
     ) -> CategoryProfile:
-        """原子 upsert 六类 Elasticsearch 向量元数据，并只保留最新来源文本。"""
+        """原子校验并更新六条特征行的 Elasticsearch 向量生成元数据。"""
         validated_metadata = validate_complete_embedding_metadata_set(metadata)
         timestamp = self._now()
         try:
@@ -247,49 +276,56 @@ class SqlAlchemyCategoryProfileRepository:
                         "Only done categories can complete vector synchronization"
                     )
 
-                features = await self._load_features(category_id)
-                profile = self._to_profile(model, features)
-                expected_sources = build_category_embedding_sources(profile.data)
-                for item in validated_metadata:
-                    if expected_sources[item.vector_type] != item.source_text:
-                        raise InvalidCategoryProfileError(
-                            "Embedding metadata source text does not match category data"
+                feature_models = (
+                    await self._session.scalars(
+                        select(ProductCategoryFeatureModel)
+                        .where(
+                            ProductCategoryFeatureModel.category_id == category_id,
+                            ProductCategoryFeatureModel.aspect.in_(
+                                tuple(item.value for item in CategoryVectorType)
+                            ),
                         )
+                        .with_for_update()
+                    )
+                ).all()
+                try:
+                    expected_sources = self._embedding_sources_from_models(
+                        feature_models
+                    )
+                except (ValidationError, ValueError) as error:
+                    raise InvalidCategoryProfileError(
+                        "Category embedding features are incomplete or invalid"
+                    ) from error
 
-                for item in validated_metadata:
-                    # (category_id, vector_type) 同时是 PostgreSQL 唯一键与 Elasticsearch 文档业务键。
-                    statement = insert(ProductCategoryEmbeddingModel).values(
-                        id=self._new_id(),
-                        category_id=category_id,
-                        vector_type=item.vector_type.value,
-                        source_text=item.source_text,
-                        source_hash=item.source_hash,
-                        model_name=item.model_name,
-                        dimension=item.dimension,
-                        created_at=timestamp,
-                        updated_at=timestamp,
-                    )
-                    statement = statement.on_conflict_do_update(
-                        constraint="uq_product_category_embeddings_category_type",
-                        set_={
-                            "source_text": item.source_text,
-                            "source_hash": item.source_hash,
-                            "model_name": item.model_name,
-                            "dimension": item.dimension,
-                            "updated_at": timestamp,
-                        },
-                    )
-                    await self._session.execute(statement)
+                metadata_by_type = {
+                    item.vector_type: item for item in validated_metadata
+                }
+                models_by_type = {
+                    CategoryVectorType(item.aspect): item
+                    for item in feature_models
+                }
+                for source in expected_sources:
+                    item = metadata_by_type[source.vector_type]
+                    if source.content != item.source_text:
+                        raise InvalidCategoryProfileError(
+                            "Embedding metadata source text does not match category feature"
+                        )
+                    feature_model = models_by_type[source.vector_type]
+                    feature_model.embedding_source_hash = item.source_hash
+                    feature_model.embedding_model_name = item.model_name
+                    feature_model.embedding_dimension = item.dimension
+                    feature_model.updated_at = timestamp
 
                 model.embedding_status = CategoryEmbeddingStatus.DONE.value
                 model.embedding_error_code = None
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
                 model.updated_at = timestamp
+                semantics = await self._load_semantics(category_id)
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category embedding metadata replacement failed") from error
-        return self._to_profile(model, features)
+        return self._to_profile(model, semantics)
 
     async def mark_embedding_failed(
         self,
@@ -319,7 +355,19 @@ class SqlAlchemyCategoryProfileRepository:
                 )
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
-                model.updated_at = self._now()
+                timestamp = self._now()
+                model.updated_at = timestamp
+                # 永久失败时不能保留一组可能对应旧 generation 的 READY 元数据。
+                await self._session.execute(
+                    sql_update(ProductCategoryFeatureModel)
+                    .where(ProductCategoryFeatureModel.category_id == category_id)
+                    .values(
+                        embedding_source_hash=None,
+                        embedding_model_name=None,
+                        embedding_dimension=None,
+                        updated_at=timestamp,
+                    )
+                )
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category embedding failure save failed") from error
@@ -333,6 +381,7 @@ class SqlAlchemyCategoryProfileRepository:
         normalized_worker_id = self._validate_lease(worker_id, lease_until)
         claim_time = self._now()
         claimed_profile: CategoryProfile | None = None
+        claimed_sources: tuple[CategoryEmbeddingSource, ...] = ()
         try:
             async with self._session.begin():
                 while claimed_profile is None:
@@ -357,8 +406,16 @@ class SqlAlchemyCategoryProfileRepository:
                     if model is None:
                         return None
                     try:
-                        features = await self._load_features(model.id)
-                        claimed_profile = self._to_profile(model, features)
+                        semantics = await self._load_semantics(model.id)
+                        candidate_profile = self._to_profile(model, semantics)
+                        candidate_sources = (
+                            await self._load_embedding_sources(model.id)
+                            if candidate_profile.status is CategoryStatus.DONE
+                            else ()
+                        )
+                        # 只有类别和六条来源都通过校验后才结束扫描循环。
+                        claimed_profile = candidate_profile
+                        claimed_sources = candidate_sources
                     except (ValidationError, ValueError):
                         # 旧版本或人工 SQL 可能留下违反当前 DONE 完整性契约的记录。
                         # 两值状态无法单独表达失败，因此错误码负责永久隔离；正式
@@ -377,7 +434,10 @@ class SqlAlchemyCategoryProfileRepository:
                     await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Category embedding claim failed") from error
-        return CategoryEmbeddingWorkItem(category=claimed_profile)
+        return CategoryEmbeddingWorkItem(
+            category=claimed_profile,
+            sources=claimed_sources,
+        )
 
     async def renew_embedding_lease(
         self,
@@ -442,7 +502,7 @@ class SqlAlchemyCategoryProfileRepository:
         worker_id: str,
         generation: int,
     ) -> CategoryProfile:
-        """完成 NOT_DONE 类别的 ES 去激活，并清除已失效的六类元数据。"""
+        """完成 NOT_DONE 类别的 ES 去激活，并清空特征行的生成元数据。"""
         timestamp = self._now()
         try:
             async with self._session.begin():
@@ -463,8 +523,13 @@ class SqlAlchemyCategoryProfileRepository:
                         "Done category cannot be marked as not applicable"
                     )
                 await self._session.execute(
-                    delete(ProductCategoryEmbeddingModel).where(
-                        ProductCategoryEmbeddingModel.category_id == category_id
+                    sql_update(ProductCategoryFeatureModel)
+                    .where(ProductCategoryFeatureModel.category_id == category_id)
+                    .values(
+                        embedding_source_hash=None,
+                        embedding_model_name=None,
+                        embedding_dimension=None,
+                        updated_at=timestamp,
                     )
                 )
                 model.embedding_status = CategoryEmbeddingStatus.DONE.value
@@ -472,13 +537,13 @@ class SqlAlchemyCategoryProfileRepository:
                 model.embedding_lease_owner = None
                 model.embedding_lease_until = None
                 model.updated_at = timestamp
-                features = await self._load_features(category_id)
+                semantics = await self._load_semantics(category_id)
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError(
                 "Category embedding deactivation save failed"
             ) from error
-        return self._to_profile(model, features)
+        return self._to_profile(model, semantics)
 
     def _validate_lease(self, worker_id: str, lease_until: datetime) -> str:
         normalized_worker_id = self._validate_worker_id(worker_id)
@@ -523,10 +588,10 @@ class SqlAlchemyCategoryProfileRepository:
                 )
                 if model is None:
                     return None
-                features = await self._load_features(model.id)
+                semantics = await self._load_semantics(model.id)
         except SQLAlchemyError as error:
             raise PersistenceError("Category profile lookup failed") from error
-        return self._to_profile(model, features)
+        return self._to_profile(model, semantics)
 
     async def _validate_parent(
         self,
@@ -551,49 +616,104 @@ class SqlAlchemyCategoryProfileRepository:
                 "Category level must be exactly one greater than its parent"
             )
 
-    async def _load_features(
+    async def _load_semantics(
         self,
         category_id: UUID,
-    ) -> tuple[CategoryFeature, ...]:
-        """读取最新特征；向量文本在领域层按规范化文本再次确定性排序。"""
+    ) -> tuple[CategorySemantic, ...]:
+        """按与 Product 一致的固定方面顺序读取类别的五条语义。"""
         models = (
             await self._session.scalars(
                 select(ProductCategoryFeatureModel)
-                .where(ProductCategoryFeatureModel.category_id == category_id)
+                .where(
+                    ProductCategoryFeatureModel.category_id == category_id,
+                    ProductCategoryFeatureModel.aspect.in_(
+                        tuple(item.value for item in CategorySemanticAspect)
+                    ),
+                )
                 .order_by(
-                    ProductCategoryFeatureModel.feature_type,
-                    ProductCategoryFeatureModel.feature_text,
+                    ProductCategoryFeatureModel.aspect,
                 )
             )
         ).all()
         return tuple(
-            CategoryFeature(
-                feature_type=CategoryFeatureType(model.feature_type),
-                feature_text=model.feature_text,
-                description=model.description,
+            CategorySemantic(
+                aspect=CategorySemanticAspect(model.aspect),
+                content=model.content,
             )
             for model in models
         )
 
+    async def _load_embedding_sources(
+        self,
+        category_id: UUID,
+    ) -> tuple[CategoryEmbeddingSource, ...]:
+        """直接读取类别的六条特征 content，并拒绝任何缺失或重复集合。"""
+        models = (
+            await self._session.scalars(
+                select(ProductCategoryFeatureModel).where(
+                    ProductCategoryFeatureModel.category_id == category_id,
+                    ProductCategoryFeatureModel.aspect.in_(
+                        tuple(item.value for item in CategoryVectorType)
+                    ),
+                )
+            )
+        ).all()
+        return self._embedding_sources_from_models(models)
+
+    @staticmethod
+    def _embedding_sources_from_models(
+        models: list[ProductCategoryFeatureModel],
+    ) -> tuple[CategoryEmbeddingSource, ...]:
+        """把 ORM 行转换为领域来源，并统一完成六类集合校验和排序。"""
+        sources = tuple(
+            CategoryEmbeddingSource(
+                vector_type=CategoryVectorType(model.aspect),
+                content=model.content,
+            )
+            for model in models
+        )
+        return validate_complete_embedding_source_set(sources)
+
     def _feature_models(
         self,
         category_id: UUID,
-        features: tuple[CategoryFeature, ...],
+        data: CategoryProfileData,
         timestamp: datetime,
     ) -> list[ProductCategoryFeatureModel]:
-        """将已完成领域校验的最新语义特征转换为 ORM 实体。"""
-        return [
+        """持久化人工语义；事实完整时同时生成一条不可独立提交的综合画像。"""
+        models = [
             ProductCategoryFeatureModel(
                 id=self._new_id(),
                 category_id=category_id,
-                feature_type=feature.feature_type.value,
-                feature_text=feature.feature_text,
-                description=feature.description,
+                aspect=semantic.aspect.value,
+                content=semantic.content,
+                embedding_source_hash=None,
+                embedding_model_name=None,
+                embedding_dimension=None,
                 created_at=timestamp,
                 updated_at=timestamp,
             )
-            for feature in features
+            for semantic in data.semantics
         ]
+        present_aspects = {semantic.aspect for semantic in data.semantics}
+        if (
+            data.definition
+            and present_aspects == REQUIRED_DONE_SEMANTIC_FEATURE_TYPES
+        ):
+            models.append(
+                ProductCategoryFeatureModel(
+                    id=self._new_id(),
+                    category_id=category_id,
+                    aspect=CategoryVectorType.综合画像.value,
+                    content=build_category_composite_profile(data),
+                    embedding_source_hash=None,
+                    embedding_model_name=None,
+                    embedding_dimension=None,
+                    created_at=timestamp,
+                    updated_at=timestamp,
+                )
+            )
+        return models
 
     @staticmethod
     def _category_values(data: CategoryProfileData) -> dict[str, object]:
@@ -610,10 +730,8 @@ class SqlAlchemyCategoryProfileRepository:
 
     @staticmethod
     def _boundary_values(data: CategoryBoundaryData) -> dict[str, object]:
-        """构造边界列，不包含已删除的相似原因和双向决策规则。"""
+        """构造只包含双方特征和状态的边界持久化字段。"""
         return {
-            "key_difference": data.key_difference,
-            "shared_features": list(data.shared_features),
             "category_a_features": list(data.category_a_features),
             "category_b_features": list(data.category_b_features),
             "status": data.status.value,
@@ -622,7 +740,7 @@ class SqlAlchemyCategoryProfileRepository:
     @staticmethod
     def _to_profile(
         model: ProductCategoryModel,
-        features: tuple[CategoryFeature, ...],
+        semantics: tuple[CategorySemantic, ...],
     ) -> CategoryProfile:
         """将数据库当前记录转换为不可变领域快照。"""
         return CategoryProfile(
@@ -634,7 +752,7 @@ class SqlAlchemyCategoryProfileRepository:
             keywords=tuple(model.keywords),
             search_boost_terms=tuple(model.search_boost_terms),
             status=CategoryStatus(model.status),
-            features=features,
+            semantics=semantics,
             embedding_status=CategoryEmbeddingStatus(model.embedding_status),
             embedding_error_code=model.embedding_error_code,
             embedding_generation=model.embedding_generation,
@@ -649,8 +767,6 @@ class SqlAlchemyCategoryProfileRepository:
             id=model.id,
             category_a_id=model.category_a_id,
             category_b_id=model.category_b_id,
-            key_difference=model.key_difference,
-            shared_features=tuple(model.shared_features),
             category_a_features=tuple(model.category_a_features),
             category_b_features=tuple(model.category_b_features),
             status=BoundaryStatus(model.status),

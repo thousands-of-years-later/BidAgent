@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from decimal import Decimal
 
 from pydantic import AliasChoices, Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -40,6 +41,20 @@ from app.shared.constants import (
     DEFAULT_PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_PRODUCT_PROFILE_WORKER_LEASE_SECONDS,
     DEFAULT_PRODUCT_PROFILE_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_PRODUCT_CATEGORY_FUNCTION_WEIGHT,
+    DEFAULT_PRODUCT_CATEGORY_PURPOSE_WEIGHT,
+    DEFAULT_PRODUCT_CATEGORY_SCENARIO_WEIGHT,
+    DEFAULT_PRODUCT_CATEGORY_AUDIENCE_WEIGHT,
+    DEFAULT_PRODUCT_CATEGORY_TECHNOLOGY_WEIGHT,
+    DEFAULT_PRODUCT_CATEGORY_SCORE_THRESHOLD,
+    DEFAULT_PRODUCT_CATEGORY_AMBIGUITY_MARGIN,
+    DEFAULT_PRODUCT_CATEGORY_RAG_RETRIEVAL_TOP_K,
+    DEFAULT_PRODUCT_CATEGORY_RAG_RERANK_TOP_N,
+    DEFAULT_PRODUCT_CATEGORY_RAG_VECTOR_MIN_SIMILARITY,
+    DEFAULT_PRODUCT_CATEGORY_RAG_RERANK_MIN_SCORE,
+    DEFAULT_PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_PRODUCT_CATEGORY_WORKER_LEASE_SECONDS,
+    DEFAULT_PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_RERANK_MAX_RETRIES,
     DEFAULT_RERANK_RETRY_BACKOFF_SECONDS,
     DEFAULT_RERANK_TIMEOUT_SECONDS,
@@ -112,6 +127,16 @@ class Settings(BaseSettings):
     product_document_upload_chunk_size_bytes: int = Field(
         default=DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
         validation_alias="PRODUCT_DOCUMENT_UPLOAD_CHUNK_SIZE_BYTES",
+        gt=0,
+    )
+    bid_document_max_upload_size_bytes: int = Field(
+        default=DEFAULT_MAX_UPLOAD_SIZE_BYTES,
+        validation_alias="BID_DOCUMENT_MAX_UPLOAD_SIZE_BYTES",
+        gt=0,
+    )
+    bid_document_upload_chunk_size_bytes: int = Field(
+        default=DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
+        validation_alias="BID_DOCUMENT_UPLOAD_CHUNK_SIZE_BYTES",
         gt=0,
     )
     mineru_base_url: str = Field(
@@ -315,6 +340,20 @@ class Settings(BaseSettings):
         validation_alias="PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS",
         gt=0,
     )
+    product_category_function_weight: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_FUNCTION_WEIGHT, validation_alias="PRODUCT_CATEGORY_FUNCTION_WEIGHT", gt=0, le=1)
+    product_category_purpose_weight: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_PURPOSE_WEIGHT, validation_alias="PRODUCT_CATEGORY_PURPOSE_WEIGHT", gt=0, le=1)
+    product_category_scenario_weight: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_SCENARIO_WEIGHT, validation_alias="PRODUCT_CATEGORY_SCENARIO_WEIGHT", gt=0, le=1)
+    product_category_audience_weight: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_AUDIENCE_WEIGHT, validation_alias="PRODUCT_CATEGORY_AUDIENCE_WEIGHT", gt=0, le=1)
+    product_category_technology_weight: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_TECHNOLOGY_WEIGHT, validation_alias="PRODUCT_CATEGORY_TECHNOLOGY_WEIGHT", gt=0, le=1)
+    product_category_score_threshold: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_SCORE_THRESHOLD, validation_alias="PRODUCT_CATEGORY_SCORE_THRESHOLD", ge=-1, le=1)
+    product_category_ambiguity_margin: Decimal = Field(default=DEFAULT_PRODUCT_CATEGORY_AMBIGUITY_MARGIN, validation_alias="PRODUCT_CATEGORY_AMBIGUITY_MARGIN", ge=0, le=2)
+    product_category_rag_retrieval_top_k: int = Field(default=DEFAULT_PRODUCT_CATEGORY_RAG_RETRIEVAL_TOP_K, validation_alias="PRODUCT_CATEGORY_RAG_RETRIEVAL_TOP_K", gt=0)
+    product_category_rag_rerank_top_n: int = Field(default=DEFAULT_PRODUCT_CATEGORY_RAG_RERANK_TOP_N, validation_alias="PRODUCT_CATEGORY_RAG_RERANK_TOP_N", gt=0)
+    product_category_rag_vector_min_similarity: float = Field(default=DEFAULT_PRODUCT_CATEGORY_RAG_VECTOR_MIN_SIMILARITY, validation_alias="PRODUCT_CATEGORY_RAG_VECTOR_MIN_SIMILARITY", ge=-1, le=1)
+    product_category_rag_rerank_min_score: float = Field(default=DEFAULT_PRODUCT_CATEGORY_RAG_RERANK_MIN_SCORE, validation_alias="PRODUCT_CATEGORY_RAG_RERANK_MIN_SCORE", ge=0, le=1)
+    product_category_worker_poll_interval_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS", ge=0)
+    product_category_worker_lease_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_LEASE_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_LEASE_SECONDS", gt=0)
+    product_category_worker_heartbeat_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS", gt=0)
     scope_worker_poll_interval_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
         validation_alias="SCOPE_WORKER_POLL_INTERVAL_SECONDS",
@@ -399,6 +438,19 @@ class Settings(BaseSettings):
             raise ValueError(
                 "PRODUCT_PROFILE_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
             )
+        category_weights = (
+            self.product_category_function_weight,
+            self.product_category_purpose_weight,
+            self.product_category_scenario_weight,
+            self.product_category_audience_weight,
+            self.product_category_technology_weight,
+        )
+        if sum(category_weights, Decimal("0")) != Decimal("1"):
+            raise ValueError("PRODUCT_CATEGORY_*_WEIGHT values must sum to one")
+        if self.product_category_rag_rerank_top_n > self.product_category_rag_retrieval_top_k:
+            raise ValueError("PRODUCT_CATEGORY_RAG_RERANK_TOP_N must not exceed retrieval top-k")
+        if self.product_category_worker_heartbeat_seconds >= self.product_category_worker_lease_seconds:
+            raise ValueError("PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS must be less than lease seconds")
         return self
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -17,6 +18,15 @@ from app.domain.category_profile import (
 )
 from app.domain.product import ProductSemanticText
 from app.domain.product_profile import ProductSemanticCandidate
+from app.domain.product_category_classification import (
+    CategoryAspectSimilarity,
+    ClassificationCategoryVectorReference,
+)
+from app.domain.product_profile import (
+    ProductProfileAspect,
+    ProductProfileEmbeddingMetadata,
+    build_product_profile_es_document_id,
+)
 from app.domain.vector_index import (
     CategoryVectorDocument,
     ProductProfileVectorDocument,
@@ -96,6 +106,21 @@ def _embedding_mapping() -> dict[str, object]:
         "similarity": VECTOR_SIMILARITY,
         "index_options": {"type": VECTOR_INDEX_TYPE},
     }
+
+
+def _require_finite_embedding(values: tuple[float, ...]) -> tuple[float, ...]:
+    """拒绝空向量、布尔值和非有限数，避免向 ES 发送不可比较的 kNN 输入。"""
+    if not values:
+        raise ValueError("embedding must not be empty")
+    normalized: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("embedding must contain only numeric values")
+        normalized_value = float(value)
+        if not math.isfinite(normalized_value):
+            raise ValueError("embedding must contain only finite values")
+        normalized.append(normalized_value)
+    return tuple(normalized)
 
 
 def _contains_contract(actual: object, expected: object) -> bool:
@@ -298,6 +323,312 @@ class ElasticsearchVectorIndex:
             PRODUCT_PROFILE_VECTOR_WRITE_ALIAS,
             documents,
         )
+
+    async def load_product_profile_vectors(
+        self,
+        *,
+        product_id: UUID,
+        expected_embeddings: tuple[ProductProfileEmbeddingMetadata, ...],
+    ) -> dict[ProductProfileAspect, tuple[float, ...]]:
+        """读取五个当前 Product 画像向量，并逐字段核对 PostgreSQL 元数据。"""
+        expected_by_id: dict[str, tuple[ProductProfileAspect, ProductProfileEmbeddingMetadata]] = {}
+        for item in expected_embeddings:
+            if item.vector_type.value not in {aspect.value for aspect in ProductProfileAspect}:
+                raise ValueError("classification only accepts five product profile vectors")
+            aspect = ProductProfileAspect(item.vector_type.value)
+            document_id = build_product_profile_es_document_id(product_id, item.vector_type)
+            if document_id in expected_by_id:
+                raise ValueError("product profile vector metadata contains duplicates")
+            expected_by_id[document_id] = (aspect, item)
+        if len(expected_by_id) != len(ProductProfileAspect):
+            raise ValueError("classification requires complete five product profile vectors")
+        response = await self._request(
+            "POST",
+            f"/{PRODUCT_PROFILE_VECTOR_READ_ALIAS}/_mget",
+            json_body={"ids": list(expected_by_id)},
+        )
+        if not response.is_success:
+            raise VectorIndexResponseError(
+                f"Elasticsearch product profile vector lookup failed with status {response.status_code}"
+            )
+        try:
+            docs = response.json()["docs"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch product profile mget response is invalid"
+            ) from error
+        if not isinstance(docs, list) or len(docs) != len(expected_by_id):
+            raise VectorIndexResponseError(
+                "Elasticsearch product profile vector set is incomplete"
+            )
+        parsed: dict[ProductProfileAspect, tuple[float, ...]] = {}
+        for doc in docs:
+            try:
+                document_id = doc["_id"]
+                found = doc["found"] is True
+                source = doc["_source"]
+                expected = expected_by_id.get(document_id)
+                if expected is None:
+                    raise ValueError("unexpected product profile document")
+                aspect, metadata = expected
+                valid = (
+                    found
+                    and source["document_id"] == document_id
+                    and source["product_id"] == str(product_id)
+                    and source["vector_type"] == aspect.value
+                    and source["source_hash"] == metadata.source_hash
+                    and source["model_name"] == metadata.model_name
+                    and source["dimension"] == metadata.dimension
+                    and source["generation"] == metadata.generation
+                    and source["has_content"] is True
+                )
+                embedding = _require_finite_embedding(tuple(source["embedding"]))
+            except (KeyError, TypeError, ValueError) as error:
+                raise VectorIndexResponseError(
+                    "Elasticsearch product profile vector snapshot is invalid"
+                ) from error
+            if not valid or aspect in parsed:
+                raise VectorIndexResponseError(
+                    "Elasticsearch product profile vector snapshot is stale or duplicate"
+                )
+            parsed[aspect] = embedding
+        if set(parsed) != set(ProductProfileAspect):
+            raise VectorIndexResponseError(
+                "Elasticsearch product profile vector set is incomplete"
+            )
+        return parsed
+
+    async def retrieve_category_similarities(
+        self,
+        *,
+        query_vectors: Mapping[ProductProfileAspect, tuple[float, ...]],
+        expected_vectors: tuple[ClassificationCategoryVectorReference, ...],
+    ) -> tuple[CategoryAspectSimilarity, ...]:
+        """一次 msearch 执行五个同类型 kNN，并返回原始 cosine 五乘七矩阵。"""
+        if set(query_vectors) != set(ProductProfileAspect):
+            raise ValueError("classification query vectors must contain five aspects")
+        normalized_queries = {
+            aspect: _require_finite_embedding(tuple(query_vectors[aspect]))
+            for aspect in ProductProfileAspect
+        }
+        expected_by_aspect: dict[
+            ProductProfileAspect, dict[str, ClassificationCategoryVectorReference]
+        ] = {aspect: {} for aspect in ProductProfileAspect}
+        category_ids: set[UUID] = set()
+        for item in expected_vectors:
+            by_id = expected_by_aspect[item.aspect]
+            if item.document_id in by_id:
+                raise ValueError("category vector metadata contains duplicates")
+            by_id[item.document_id] = item
+            category_ids.add(item.category_id)
+        if len(category_ids) != 7 or any(
+            len(items) != 7 for items in expected_by_aspect.values()
+        ):
+            raise ValueError("classification requires a complete five by seven category matrix")
+        lines: list[str] = []
+        for aspect in ProductProfileAspect:
+            expected = expected_by_aspect[aspect]
+            lines.append("{}")
+            lines.append(
+                json.dumps(
+                    {
+                        "size": 7,
+                        "_source": [
+                            "document_id",
+                            "category_id",
+                            "category_name",
+                            "category_level",
+                            "vector_type",
+                            "source_hash",
+                            "model_name",
+                            "dimension",
+                            "generation",
+                            "is_active",
+                        ],
+                        "knn": {
+                            "field": "embedding",
+                            "query_vector": list(normalized_queries[aspect]),
+                            "k": 7,
+                            "num_candidates": 70,
+                            "filter": {
+                                "bool": {
+                                    "filter": [
+                                        {"terms": {"document_id": list(expected)}},
+                                        {"term": {"vector_type": aspect.value}},
+                                        {"term": {"is_active": True}},
+                                    ]
+                                }
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        response = await self._request(
+            "POST",
+            f"/{CATEGORY_VECTOR_READ_ALIAS}/_msearch",
+            content=("\n".join(lines) + "\n").encode("utf-8"),
+            headers={"Content-Type": BULK_CONTENT_TYPE},
+        )
+        if not response.is_success:
+            raise VectorIndexResponseError(
+                f"Elasticsearch category msearch failed with status {response.status_code}"
+            )
+        try:
+            responses = response.json()["responses"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch category msearch response is invalid"
+            ) from error
+        if not isinstance(responses, list) or len(responses) != len(ProductProfileAspect):
+            raise VectorIndexResponseError(
+                "Elasticsearch category msearch response count is invalid"
+            )
+        parsed: list[CategoryAspectSimilarity] = []
+        for aspect, item_response in zip(ProductProfileAspect, responses, strict=True):
+            try:
+                hits = item_response["hits"]["hits"]
+            except (KeyError, TypeError) as error:
+                raise VectorIndexResponseError(
+                    "Elasticsearch category kNN hits are invalid"
+                ) from error
+            expected = expected_by_aspect[aspect]
+            if not isinstance(hits, list) or len(hits) != len(expected):
+                raise VectorIndexResponseError(
+                    "Elasticsearch category kNN result is not a complete seven-category set"
+                )
+            seen: set[str] = set()
+            for hit in hits:
+                try:
+                    document_id = hit["_id"]
+                    score = float(hit["_score"])
+                    source = hit["_source"]
+                    reference = expected.get(document_id)
+                    valid = (
+                        reference is not None
+                        and document_id not in seen
+                        and source["document_id"] == document_id
+                        and source["category_id"] == str(reference.category_id)
+                        and source["category_name"] == reference.category_name
+                        and source["category_level"] == reference.category_level
+                        and source["vector_type"] == aspect.value
+                        and source["source_hash"] == reference.source_hash
+                        and source["model_name"] == reference.model_name
+                        and source["dimension"] == reference.dimension
+                        and source["generation"] == reference.generation
+                        and source["is_active"] is True
+                    )
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                    reference = None
+                if not valid or reference is None:
+                    raise VectorIndexResponseError(
+                        "Elasticsearch category kNN hit is stale or invalid"
+                    )
+                seen.add(document_id)
+                raw_cosine = max(-1.0, min(1.0, (2.0 * score) - 1.0))
+                parsed.append(
+                    CategoryAspectSimilarity(
+                        category_id=reference.category_id,
+                        category_name=reference.category_name,
+                        aspect=aspect,
+                        cosine_similarity=raw_cosine,
+                    )
+                )
+        return tuple(parsed)
+
+    async def sync_product_category_projection(
+        self,
+        *,
+        product_id: UUID,
+        category_id: UUID | None,
+        semantic_texts: tuple[ProductSemanticText, ...],
+        profile_embeddings: tuple[ProductProfileEmbeddingMetadata, ...],
+    ) -> None:
+        """仅在文档 hash 与 generation 仍匹配 PG 快照时更新冗余 category_id。"""
+        semantic_snapshots = {
+            item.es_document_id: {
+                "source_hash": item.source_hash,
+                "generation": item.embedding_generation,
+            }
+            for item in semantic_texts
+        }
+        profile_snapshots = {
+            build_product_profile_es_document_id(product_id, item.vector_type): {
+                "source_hash": item.source_hash,
+                "generation": item.generation,
+            }
+            for item in profile_embeddings
+        }
+        await self._conditional_category_update(
+            PRODUCT_VECTOR_WRITE_ALIAS,
+            product_id=product_id,
+            category_id=category_id,
+            snapshots=semantic_snapshots,
+        )
+        if profile_snapshots:
+            await self._conditional_category_update(
+                PRODUCT_PROFILE_VECTOR_WRITE_ALIAS,
+                product_id=product_id,
+                category_id=category_id,
+                snapshots=profile_snapshots,
+            )
+
+    async def _conditional_category_update(
+        self,
+        write_alias: str,
+        *,
+        product_id: UUID,
+        category_id: UUID | None,
+        snapshots: Mapping[str, Mapping[str, object]],
+    ) -> None:
+        if not snapshots:
+            raise ValueError("category projection snapshot must not be empty")
+        script = (
+            "def expected=params.snapshots[ctx._id]; "
+            "if (expected == null || ctx._source.product_id != params.product_id || "
+            "ctx._source.source_hash != expected.source_hash || "
+            "ctx._source.generation != expected.generation) { ctx.op='noop'; } "
+            "else { ctx._source.category_id=params.category_id; }"
+        )
+        response = await self._request(
+            "POST",
+            f"/{write_alias}/_update_by_query",
+            params={"conflicts": "abort", "refresh": "true"},
+            json_body={
+                "query": {"ids": {"values": list(snapshots)}},
+                "script": {
+                    "lang": "painless",
+                    "source": script,
+                    "params": {
+                        "snapshots": snapshots,
+                        "product_id": str(product_id),
+                        "category_id": str(category_id) if category_id is not None else None,
+                    },
+                },
+            },
+        )
+        if not response.is_success:
+            raise VectorIndexResponseError(
+                f"Elasticsearch category projection failed with status {response.status_code}"
+            )
+        try:
+            body = response.json()
+            valid = (
+                body["total"] == len(snapshots)
+                and body["updated"] == len(snapshots)
+                and body.get("version_conflicts", 0) == 0
+                and not body.get("failures", [])
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch category projection response is invalid"
+            ) from error
+        if not valid:
+            raise VectorIndexResponseError(
+                "Elasticsearch category projection snapshot is stale or incomplete"
+            )
 
     async def hybrid_retrieve(
         self,

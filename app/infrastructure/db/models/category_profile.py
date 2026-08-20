@@ -25,7 +25,6 @@ from app.domain.category_profile import (
     CATEGORY_EMBEDDING_MODEL,
     BoundaryStatus,
     CategoryEmbeddingStatus,
-    CategoryFeatureType,
     CategoryStatus,
     CategoryVectorType,
 )
@@ -39,8 +38,7 @@ from app.shared.constants import (
 
 CATEGORY_NAME_MAX_LENGTH = 255
 CATEGORY_STATUS_MAX_LENGTH = 16
-CATEGORY_FEATURE_TYPE_MAX_LENGTH = 32
-CATEGORY_VECTOR_TYPE_MAX_LENGTH = 24
+CATEGORY_SEMANTIC_ASPECT_MAX_LENGTH = 32
 CATEGORY_EMBEDDING_MODEL_MAX_LENGTH = 128
 
 
@@ -52,9 +50,6 @@ def _sql_values(values: list[str]) -> str:
 CATEGORY_STATUS_SQL_VALUES = _sql_values([item.value for item in CategoryStatus])
 CATEGORY_EMBEDDING_STATUS_SQL_VALUES = _sql_values(
     [item.value for item in CategoryEmbeddingStatus]
-)
-CATEGORY_FEATURE_TYPE_SQL_VALUES = _sql_values(
-    [item.value for item in CategoryFeatureType]
 )
 BOUNDARY_STATUS_SQL_VALUES = _sql_values([item.value for item in BoundaryStatus])
 CATEGORY_VECTOR_TYPE_SQL_VALUES = _sql_values(
@@ -158,24 +153,51 @@ class ProductCategoryModel(Base):
 
 
 class ProductCategoryFeatureModel(Base):
-    """类别当前语义特征；不保存归一化副本、排序号或分类规则。"""
+    """类别六类当前内容及其 Elasticsearch 向量生成元数据。"""
 
     __tablename__ = "product_category_features"
     __table_args__ = (
         CheckConstraint(
-            f"feature_type IN ({CATEGORY_FEATURE_TYPE_SQL_VALUES})",
+            f"aspect IN ({CATEGORY_VECTOR_TYPE_SQL_VALUES})",
             name="ck_product_category_features_type",
+        ),
+        CheckConstraint(
+            "btrim(content) <> ''",
+            name="ck_product_category_features_content_non_blank",
+        ),
+        CheckConstraint(
+            "(embedding_source_hash IS NULL "
+            "AND embedding_model_name IS NULL "
+            "AND embedding_dimension IS NULL) OR "
+            "(embedding_source_hash IS NOT NULL "
+            "AND embedding_model_name IS NOT NULL "
+            "AND embedding_dimension IS NOT NULL)",
+            name="ck_product_category_features_embedding_metadata_all_or_none",
+        ),
+        CheckConstraint(
+            "embedding_source_hash IS NULL OR "
+            f"char_length(embedding_source_hash) = {SHA256_HEX_DIGEST_LENGTH}",
+            name="ck_product_category_features_embedding_hash_length",
+        ),
+        CheckConstraint(
+            "embedding_model_name IS NULL OR "
+            f"embedding_model_name = '{CATEGORY_EMBEDDING_MODEL}'",
+            name="ck_product_category_features_embedding_model",
+        ),
+        CheckConstraint(
+            "embedding_dimension IS NULL OR "
+            f"embedding_dimension = {CATEGORY_EMBEDDING_DIMENSION}",
+            name="ck_product_category_features_embedding_dimension",
         ),
         UniqueConstraint(
             "category_id",
-            "feature_type",
-            "feature_text",
-            name="uq_product_category_features_text",
+            "aspect",
+            name="uq_product_category_features_category_aspect",
         ),
         Index(
-            "ix_product_category_features_category_type",
+            "ix_product_category_features_category_aspect",
             "category_id",
-            "feature_type",
+            "aspect",
         ),
     )
 
@@ -185,17 +207,25 @@ class ProductCategoryFeatureModel(Base):
         ForeignKey("product_categories.id", ondelete="CASCADE"),
         nullable=False,
     )
-    feature_type: Mapped[str] = mapped_column(
-        String(CATEGORY_FEATURE_TYPE_MAX_LENGTH), nullable=False
+    aspect: Mapped[str] = mapped_column(
+        String(CATEGORY_SEMANTIC_ASPECT_MAX_LENGTH), nullable=False
     )
-    feature_text: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding_source_hash: Mapped[str | None] = mapped_column(
+        CHAR(SHA256_HEX_DIGEST_LENGTH), nullable=True
+    )
+    embedding_model_name: Mapped[str | None] = mapped_column(
+        String(CATEGORY_EMBEDDING_MODEL_MAX_LENGTH), nullable=True
+    )
+    embedding_dimension: Mapped[int | None] = mapped_column(
+        SmallInteger, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ProductCategoryBoundaryModel(Base):
-    """一行保存一对规范化类别的最新边界，不拆分规则子表。"""
+    """一行保存一对规范化类别的最新边界及双方各自特征。"""
 
     __tablename__ = "product_category_boundaries"
     __table_args__ = (
@@ -227,62 +257,10 @@ class ProductCategoryBoundaryModel(Base):
         ForeignKey("product_categories.id", ondelete="RESTRICT"),
         nullable=False,
     )
-    key_difference: Mapped[str] = mapped_column(Text, nullable=False)
-    shared_features: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     category_a_features: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     category_b_features: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     status: Mapped[str] = mapped_column(
         String(CATEGORY_STATUS_MAX_LENGTH), nullable=False
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class ProductCategoryEmbeddingModel(Base):
-    """Elasticsearch 向量的当前生成元数据，严格不包含 PostgreSQL 向量列。"""
-
-    __tablename__ = "product_category_embeddings"
-    __table_args__ = (
-        CheckConstraint(
-            f"vector_type IN ({CATEGORY_VECTOR_TYPE_SQL_VALUES})",
-            name="ck_product_category_embeddings_type",
-        ),
-        CheckConstraint(
-            f"model_name = '{CATEGORY_EMBEDDING_MODEL}'",
-            name="ck_product_category_embeddings_model",
-        ),
-        CheckConstraint(
-            f"dimension = {CATEGORY_EMBEDDING_DIMENSION}",
-            name="ck_product_category_embeddings_dimension",
-        ),
-        CheckConstraint(
-            f"char_length(source_hash) = {SHA256_HEX_DIGEST_LENGTH}",
-            name="ck_product_category_embeddings_hash_length",
-        ),
-        UniqueConstraint(
-            "category_id",
-            "vector_type",
-            name="uq_product_category_embeddings_category_type",
-        ),
-        Index("ix_product_category_embeddings_type", "vector_type"),
-    )
-
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    category_id: Mapped[UUID] = mapped_column(
-        Uuid,
-        ForeignKey("product_categories.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    vector_type: Mapped[str] = mapped_column(
-        String(CATEGORY_VECTOR_TYPE_MAX_LENGTH), nullable=False
-    )
-    source_text: Mapped[str] = mapped_column(Text, nullable=False)
-    source_hash: Mapped[str] = mapped_column(
-        CHAR(SHA256_HEX_DIGEST_LENGTH), nullable=False
-    )
-    model_name: Mapped[str] = mapped_column(
-        String(CATEGORY_EMBEDDING_MODEL_MAX_LENGTH), nullable=False
-    )
-    dimension: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

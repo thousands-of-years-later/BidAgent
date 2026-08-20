@@ -278,27 +278,29 @@
 
 ### 8.7 product_category_features
 
-用途：保存类别当前语义特征。
+用途：保存类别当前五类聚合语义。
 
-关键字段：category_id、feature_type、feature_text、description、时间戳。
+关键字段：category_id、aspect、content、时间戳。
 
 约束与关系：
 
 - category_id 外键指向 product_categories，删除策略 CASCADE。
-- category_id、feature_type、feature_text 唯一。
-- 领域层进一步拒绝 NFKC、空白和大小写归一后等价的重复特征。
+- category_id、aspect 唯一；每个类别的五个方面各有且仅有一条。
+- aspect 固定为功能、用途、适用场景、适用对象和核心技术，与 Product 五类画像一致。
+- content 使用 `1.feature_text：description` 的多行格式保存原始事实；描述不再单独存列。
 
 ### 8.8 product_category_boundaries
 
-用途：保存一对易混淆类别的当前边界。
+用途：保存一对易混淆类别的当前边界及双方各自特征。
 
-关键字段：category_a_id、category_b_id、key_difference、shared_features、category_a_features、category_b_features、status、时间戳。
+关键字段：category_a_id、category_b_id、category_a_features、category_b_features、status、时间戳。
 
 约束与关系：
 
 - 两个类别外键均指向 product_categories，删除策略 RESTRICT。
 - category_a_id 必须小于 category_b_id。
 - category_a_id 与 category_b_id 组合唯一。
+- 两侧特征数组分别描述 UUID 规范化后 A、B 类别的边界特征；不再保存关键差异摘要或共有特征。
 
 ### 8.9 product_category_embeddings
 

@@ -87,6 +87,7 @@ class MinioObjectStorage:
         content_length: int,
         file_hash: str,
         file_format: DocumentFormat,
+        object_key_prefix: str = OBJECT_KEY_PREFIX,
     ) -> str:
         """将临时上传文档写入 MinIO，且不阻塞事件循环。"""
         source_stream = stream.file if isinstance(stream, UploadFile) else stream
@@ -96,6 +97,7 @@ class MinioObjectStorage:
             content_length,
             file_hash,
             file_format,
+            object_key_prefix,
         )
 
     def _put_document_sync(
@@ -104,9 +106,14 @@ class MinioObjectStorage:
         content_length: int,
         file_hash: str,
         file_format: DocumentFormat,
+        object_key_prefix: str,
     ) -> str:
         file_extension, media_type = self._storage_attributes(file_format)
-        object_key = self._build_object_key(file_hash, file_extension)
+        object_key = self._build_object_key(
+            file_hash,
+            file_extension,
+            object_key_prefix,
+        )
         try:
             self._ensure_bucket()
             # 基于哈希的对象键使相同字节内容的重试具备幂等性。
@@ -172,8 +179,12 @@ class MinioObjectStorage:
         raise ValueError(f"Unsupported document format: {file_format}")
 
     @staticmethod
-    def _build_object_key(file_hash: str, file_extension: str) -> str:
+    def _build_object_key(
+        file_hash: str,
+        file_extension: str,
+        object_key_prefix: str = OBJECT_KEY_PREFIX,
+    ) -> str:
         return (
-            f"{OBJECT_KEY_PREFIX}/{file_hash[:OBJECT_KEY_HASH_PREFIX_LENGTH]}/"
+            f"{object_key_prefix}/{file_hash[:OBJECT_KEY_HASH_PREFIX_LENGTH]}/"
             f"{file_hash}{file_extension}"
         )

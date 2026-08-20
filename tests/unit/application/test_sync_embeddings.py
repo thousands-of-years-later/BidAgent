@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from app.application.sync_embeddings import (
     EmbeddingSyncOutcome,
@@ -12,8 +13,9 @@ from app.application.sync_embeddings import (
 )
 from app.domain.category_profile import (
     CategoryEmbeddingStatus,
-    CategoryFeature,
-    CategoryFeatureType,
+    CategoryEmbeddingSource,
+    CategorySemantic,
+    CategorySemanticAspect,
     CategoryProfile,
     CategoryStatus,
     CategoryVectorType,
@@ -47,15 +49,26 @@ def _category(status: CategoryStatus = CategoryStatus.DONE) -> CategoryProfile:
         status=status,
         embedding_status=CategoryEmbeddingStatus.NOT_DONE,
         embedding_generation=3,
-        features=(
-            CategoryFeature(feature_type=CategoryFeatureType.用途, feature_text="心电监测"),
-            CategoryFeature(feature_type=CategoryFeatureType.适用场景, feature_text="ICU"),
-            CategoryFeature(feature_type=CategoryFeatureType.适用对象, feature_text="患者"),
-            CategoryFeature(feature_type=CategoryFeatureType.功能, feature_text="采集 ECG"),
-            CategoryFeature(feature_type=CategoryFeatureType.核心技术, feature_text="十二导联"),
+        semantics=(
+            CategorySemantic(aspect=CategorySemanticAspect.功能, content="1.采集 ECG：采集心电信号。"),
+            CategorySemantic(aspect=CategorySemanticAspect.用途, content="1.心电监测：持续观察。"),
+            CategorySemantic(aspect=CategorySemanticAspect.适用场景, content="1.ICU：重症监护。"),
+            CategorySemantic(aspect=CategorySemanticAspect.适用对象, content="1.患者：受检人群。"),
+            CategorySemantic(aspect=CategorySemanticAspect.核心技术, content="1.十二导联：同步采集。"),
         ),
         created_at=NOW,
         updated_at=NOW,
+    )
+
+
+def _category_sources(
+    category: CategoryProfile,
+) -> tuple[CategoryEmbeddingSource, ...]:
+    return tuple(
+        CategoryEmbeddingSource(vector_type=vector_type, content=content)
+        for vector_type, content in build_category_embedding_sources(
+            category.data
+        ).items()
     )
 
 
@@ -181,19 +194,47 @@ class FakeVectorIndex:
 @pytest.mark.asyncio
 async def test_category_handler_embeds_and_stores_complete_original_sources() -> None:
     category = _category()
+    claimed_sources = tuple(
+        item.model_copy(
+            update={
+                "content": "1.数据库特征：只能使用领取时读取的当前内容。"
+            }
+        )
+        if item.vector_type is CategoryVectorType.用途
+        else item
+        for item in _category_sources(category)
+    )
     repository = FakeCategoryRepository(category)
     embedding = FakeEmbeddingClient()
     index = FakeVectorIndex()
     handler = SyncCategoryEmbeddingHandler(repository, embedding, index)
 
-    result = await handler.execute(CategoryEmbeddingWorkItem(category=category), "worker-1")
+    result = await handler.execute(
+        CategoryEmbeddingWorkItem(
+            category=category,
+            sources=claimed_sources,
+        ),
+        "worker-1",
+    )
 
-    expected_sources = build_category_embedding_sources(category.data)
+    expected_sources = {
+        item.vector_type: item.content for item in claimed_sources
+    }
     assert result is EmbeddingSyncOutcome.COMPLETED
     assert embedding.inputs == tuple(expected_sources[item] for item in CategoryVectorType)
     assert {item.vector_type: item.source_text for item in index.category_documents} == expected_sources
     assert repository.writeback == ("worker-1", category.embedding_generation)
     assert len(repository.metadata) == len(CategoryVectorType)
+
+
+def test_done_category_work_item_rejects_incomplete_feature_sources() -> None:
+    category = _category()
+
+    with pytest.raises(ValidationError, match="complete"):
+        CategoryEmbeddingWorkItem(
+            category=category,
+            sources=_category_sources(category)[:-1],
+        )
 
 
 @pytest.mark.asyncio
