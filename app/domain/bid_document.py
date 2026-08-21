@@ -9,11 +9,10 @@ from app.domain.ori_document import DocumentFormat
 
 
 class BidDocumentType(StrEnum):
-    """后续解析可为投标输入文档确定的业务类型。"""
+    """由用户在上传投标输入文档时指定的业务类型。"""
 
     TENDER_DOCUMENT = "TENDER_DOCUMENT"
     DEVICE_PARAMETER_DOCUMENT = "DEVICE_PARAMETER_DOCUMENT"
-
 
 @dataclass(frozen=True, slots=True)
 class BidDocument:
@@ -27,5 +26,5 @@ class BidDocument:
     upload_date: datetime
     page_count: int | None
     object_key: str
-    # 本期没有解析器，上传不能凭文件名猜测业务类型；后续只允许回填两种枚举值。
+    # 仅兼容用户指定类型契约上线前保存的历史空值；所有新上传都必须有类型。
     document_type: BidDocumentType | None

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,6 +82,30 @@ class SqlAlchemyBidDocumentRepository:
             await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Bid document metadata save failed") from error
+        return self._to_domain(model)
+
+    async def set_document_type(
+        self,
+        document_id: UUID,
+        document_type: BidDocumentType,
+    ) -> BidDocument:
+        # 只允许从历史 NULL 补填为确定枚举，避免未来其他流程已经写入的类型
+        # 被一次迟到的幂等上传静默覆盖。文件名 advisory lock 保证同名请求串行。
+        statement = (
+            update(BidDocumentModel)
+            .where(
+                BidDocumentModel.id == document_id,
+                BidDocumentModel.document_type.is_(None),
+            )
+            .values(document_type=document_type.value)
+            .returning(BidDocumentModel)
+        )
+        try:
+            model = await self._session.scalar(statement)
+        except SQLAlchemyError as error:
+            raise PersistenceError("Bid document type backfill failed") from error
+        if model is None:
+            raise PersistenceError("Bid document type backfill target was not found")
         return self._to_domain(model)
 
     @staticmethod

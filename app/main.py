@@ -17,6 +17,7 @@ from app.application.classify_product_model_scope import (
     ProductModelScopeAnalysisNotFoundError,
     ProductModelScopeResultNotReadyError,
 )
+from app.application.ingest_bid_document import BidDocumentTypeConflictError
 from app.shared.exceptions import (
     FileTooLargeError,
     InvalidDocumentError,
@@ -86,6 +87,15 @@ def _register_exception_handlers(app: FastAPI) -> None:
             content={"detail": "Document metadata could not be saved"},
         )
 
+    async def bid_document_type_conflict_handler(
+        request: Request,
+        error: BidDocumentTypeConflictError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(error)},
+        )
+
     async def not_found_handler(
         request: Request,
         error: (
@@ -120,6 +130,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(FileTooLargeError, invalid_upload_handler)
     app.add_exception_handler(ObjectStorageUnavailableError, storage_unavailable_handler)
     app.add_exception_handler(PersistenceError, persistence_error_handler)
+    app.add_exception_handler(
+        BidDocumentTypeConflictError,
+        bid_document_type_conflict_handler,
+    )
     app.add_exception_handler(ProductDocumentNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductModelScopeAnalysisNotFoundError, not_found_handler)

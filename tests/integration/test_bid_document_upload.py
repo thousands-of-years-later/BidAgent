@@ -35,31 +35,36 @@ def _integration_tests_enabled() -> bool:
     not _integration_tests_enabled(),
     reason="Set RUN_INTEGRATION_TESTS=1 with migrated PostgreSQL and MinIO.",
 )
-def test_concurrent_bid_uploads_allocate_versions_without_parsing(
+def test_concurrent_bid_uploads_use_selected_type_and_reject_type_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bucket_name = f"{TEST_BUCKET_PREFIX}-{uuid4().hex[:16]}"
-    file_name = f"bid-input-{uuid4().hex}.pdf"
+    file_name = f"bid-input-招标文件-{uuid4().hex}.pdf"
     monkeypatch.setenv("MINIO_BUCKET_NAME", bucket_name)
     get_settings.cache_clear()
     settings = get_settings()
 
     try:
-        first, changed, retry = asyncio.run(_upload_scenario(file_name))
+        first, changed, retry, conflict = asyncio.run(_upload_scenario(file_name))
 
         assert first.status_code == 201
         assert changed.status_code == 201
         assert retry.status_code == 200
+        assert conflict.status_code == 409
         assert {first.json()["version"], changed.json()["version"]} == {1, 2}
-        assert first.json()["document_type"] is None
-        assert changed.json()["document_type"] is None
+        assert first.json()["document_type"] == "TENDER_DOCUMENT"
+        assert changed.json()["document_type"] == "TENDER_DOCUMENT"
         assert retry.json()["id"] == first.json()["id"]
+        assert conflict.json() == {
+            "detail": "同名同内容文件已存在，且指定的 document_type 与现有记录不一致。"
+        }
 
         snapshots = asyncio.run(
             _load_snapshots(settings.database_url, file_name)
         )
         assert [item.version for item in snapshots] == [1, 2]
-        assert all(item.document_type is None for item in snapshots)
+        assert all(item.file_format == "PDF" for item in snapshots)
+        assert all(item.document_type == "TENDER_DOCUMENT" for item in snapshots)
         assert asyncio.run(
             _count_analysis_rows(
                 settings.database_url,
@@ -87,8 +92,8 @@ def test_concurrent_bid_uploads_allocate_versions_without_parsing(
 
 async def _upload_scenario(
     file_name: str,
-) -> tuple[httpx.Response, httpx.Response, httpx.Response]:
-    """在同一事件循环内并发发送两个版本，再验证一次幂等重试。"""
+) -> tuple[httpx.Response, httpx.Response, httpx.Response, httpx.Response]:
+    """并发发送两个版本，再验证同类型幂等与异类型冲突。"""
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(
         transport=transport,
@@ -97,10 +102,12 @@ async def _upload_scenario(
         first, changed = await asyncio.gather(
             client.post(
                 "/api/v1/bid-documents",
+                data={"document_type": "TENDER_DOCUMENT"},
                 files={"file": (file_name, io.BytesIO(VALID_PDF), "application/pdf")},
             ),
             client.post(
                 "/api/v1/bid-documents",
+                data={"document_type": "TENDER_DOCUMENT"},
                 files={
                     "file": (
                         file_name,
@@ -112,9 +119,15 @@ async def _upload_scenario(
         )
         retry = await client.post(
             "/api/v1/bid-documents",
+            data={"document_type": "TENDER_DOCUMENT"},
             files={"file": (file_name, io.BytesIO(VALID_PDF), "application/pdf")},
         )
-    return first, changed, retry
+        conflict = await client.post(
+            "/api/v1/bid-documents",
+            data={"document_type": "DEVICE_PARAMETER_DOCUMENT"},
+            files={"file": (file_name, io.BytesIO(VALID_PDF), "application/pdf")},
+        )
+    return first, changed, retry, conflict
 
 
 async def _load_snapshots(

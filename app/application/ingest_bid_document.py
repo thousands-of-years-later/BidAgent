@@ -10,7 +10,7 @@ from starlette.datastructures import UploadFile
 from app.application.document_upload import DocumentUploadValidator
 from app.application.ports.bid_document_repository import BidDocumentRepository
 from app.application.ports.object_storage import ObjectStorage
-from app.domain.bid_document import BidDocument
+from app.domain.bid_document import BidDocument, BidDocumentType
 from app.shared.constants import (
     BID_DOCUMENT_OBJECT_KEY_PREFIX,
     DEFAULT_MAX_UPLOAD_SIZE_BYTES,
@@ -20,11 +20,21 @@ from app.shared.constants import (
 )
 
 
+BID_DOCUMENT_TYPE_CONFLICT_MESSAGE = (
+    "同名同内容文件已存在，且指定的 document_type 与现有记录不一致。"
+)
+
+
+class BidDocumentTypeConflictError(Exception):
+    """同一文件的既有非空类型与本次用户选择不一致。"""
+
+
 @dataclass(frozen=True, slots=True)
 class UploadBidDocumentCommand:
     """统一投标输入文档上传用例的请求。"""
 
     file: UploadFile
+    document_type: BidDocumentType
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +46,7 @@ class UploadBidDocumentResult:
 
 
 class UploadBidDocumentHandler:
-    """存储待后续识别为招标文件或器械参数文件的源文档。"""
+    """按用户指定类型存储招标文件或器械参数文件源文档。"""
 
     def __init__(
         self,
@@ -60,16 +70,27 @@ class UploadBidDocumentHandler:
         self,
         command: UploadBidDocumentCommand,
     ) -> UploadBidDocumentResult:
-        """按规范化文件名管理统一版本，并幂等复用同名同内容记录。"""
+        """按规范化文件名管理版本，并校验同名同内容记录的类型。"""
         upload = await self._validator.inspect(command.file)
 
-        # 类型尚未识别，因此当前版本锁只以文件名为业务键。
+        # 文件名只承担版本序列与并发锁业务键，不参与 document_type 判断。
         async with self._repository.lock_document_name(upload.file_name):
             existing = await self._repository.get_by_file_name_and_hash(
                 upload.file_name,
                 upload.file_hash,
             )
             if existing is not None:
+                # 历史空类型按本次用户选择补填；已有非空类型则必须与本次选择
+                # 完全一致。冲突在任何 MinIO 或数据库写操作前终止，避免静默改类。
+                if existing.document_type is None:
+                    existing = await self._repository.set_document_type(
+                        existing.id,
+                        command.document_type,
+                    )
+                elif existing.document_type is not command.document_type:
+                    raise BidDocumentTypeConflictError(
+                        BID_DOCUMENT_TYPE_CONFLICT_MESSAGE
+                    )
                 return UploadBidDocumentResult(document=existing, created=False)
 
             latest_version = await self._repository.get_latest_version(upload.file_name)
@@ -94,7 +115,7 @@ class UploadBidDocumentHandler:
                 upload_date=self._now().astimezone(UTC),
                 page_count=None,
                 object_key=object_key,
-                document_type=None,
+                document_type=command.document_type,
             )
             persisted = await self._repository.add(document)
             return UploadBidDocumentResult(document=persisted, created=True)

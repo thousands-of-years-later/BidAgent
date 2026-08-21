@@ -11,12 +11,18 @@ def test_bid_document_migration_creates_nullable_classified_metadata(
 ) -> None:
     migration = importlib.import_module(MIGRATION_MODULE)
     tables: dict[str, set[str]] = {}
+    columns: dict[str, dict[str, object]] = {}
     constraints: list[str] = []
     indexes: list[str] = []
 
     def create_table(name, *items, **_kwargs):
         tables[name] = {
             item.name for item in items if getattr(item, "name", None) is not None
+        }
+        columns[name] = {
+            item.name: item
+            for item in items
+            if item.__class__.__name__ == "Column"
         }
         constraints.extend(
             str(item.sqltext) for item in items if hasattr(item, "sqltext")
@@ -43,6 +49,10 @@ def test_bid_document_migration_creates_nullable_classified_metadata(
         "object_key",
         "document_type",
     }.issubset(tables["bid_documents"])
+    file_format_column = columns["bid_documents"]["file_format"]
+    assert file_format_column.nullable is False
+    assert file_format_column.type.length == migration.DOCUMENT_FORMAT_MAX_LENGTH
+    assert "file_format IN ('PDF', 'DOCX')" in constraints
     assert any(
         "document_type IS NULL" in value
         and "TENDER_DOCUMENT" in value

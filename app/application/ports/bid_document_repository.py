@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, runtime_checkable
+from uuid import UUID
 
-from app.domain.bid_document import BidDocument
+from app.domain.bid_document import BidDocument, BidDocumentType
 
 
 @runtime_checkable
@@ -21,7 +22,14 @@ class BidDocumentRepository(Protocol):
         """查询同名同内容的幂等上传记录。"""
 
     async def get_latest_version(self, file_name: str) -> int | None:
-        """查询尚未分类的统一文件名版本序列。"""
+        """查询统一文件名版本序列中的最高版本。"""
 
     async def add(self, document: BidDocument) -> BidDocument:
         """在当前文件名锁事务中持久化一个新版本。"""
+
+    async def set_document_type(
+        self,
+        document_id: UUID,
+        document_type: BidDocumentType,
+    ) -> BidDocument:
+        """在当前文件名锁事务中补填一条历史记录的空类型。"""

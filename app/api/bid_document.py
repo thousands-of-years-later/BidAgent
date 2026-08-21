@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import get_upload_bid_document_handler
@@ -11,9 +11,10 @@ from app.application.ingest_bid_document import (
     UploadBidDocumentCommand,
     UploadBidDocumentHandler,
 )
+from app.domain.bid_document import BidDocumentType
 
 
-BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE = "文件上传成功，等待后续类型识别与解析。"
+BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE = "文件上传成功，已按用户指定类型保存，等待后续解析。"
 
 router = APIRouter(prefix="/bid-documents", tags=["Bid documents"])
 
@@ -30,7 +31,13 @@ router = APIRouter(prefix="/bid-documents", tags=["Bid documents"])
         },
         status.HTTP_422_UNPROCESSABLE_CONTENT: {
             "description": (
-                "The file is not an accepted PDF or DOCX, or exceeds the configured limit."
+                "The document type is missing or invalid, or the file is not an "
+                "accepted PDF or DOCX, or exceeds the configured limit."
+            )
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": (
+                "The same file already exists with a different document type."
             )
         },
         status.HTTP_500_INTERNAL_SERVER_ERROR: {
@@ -44,15 +51,21 @@ router = APIRouter(prefix="/bid-documents", tags=["Bid documents"])
 async def upload_bid_document(
     file: Annotated[
         UploadFile,
-        File(description="Bid input PDF or DOCX; its business type is recognized later"),
+        File(description="Bid input PDF or DOCX"),
+    ],
+    document_type: Annotated[
+        BidDocumentType,
+        Form(description="User-selected bid input document type"),
     ],
     handler: Annotated[
         UploadBidDocumentHandler,
         Depends(get_upload_bid_document_handler),
     ],
 ) -> JSONResponse:
-    """只保存投标输入源文件及待分类元数据，不创建任何解析任务。"""
-    result = await handler.execute(UploadBidDocumentCommand(file=file))
+    """按用户指定类型保存投标输入源文件，不创建任何解析任务。"""
+    result = await handler.execute(
+        UploadBidDocumentCommand(file=file, document_type=document_type)
+    )
     response_status = (
         status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
     )

@@ -27,7 +27,7 @@ SUPPORTED_BID_DOCUMENT_TYPE_SQL_VALUES = ", ".join(
 
 
 class BidDocumentModel(Base):
-    """待分类的招标文件或器械参数文件源版本。"""
+    """统一存储招标文件或器械参数文件源版本。"""
 
     __tablename__ = "bid_documents"
     __table_args__ = (

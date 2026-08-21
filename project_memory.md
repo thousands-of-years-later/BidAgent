@@ -329,17 +329,18 @@ Product 原文或画像失效时，同一事务撤销当前 Product 类别并重
 
 ## 设计方案
 
-`POST /api/v1/bid-documents` 是招标文件与器械参数文件共用的单文件上传入口，只接收 PDF 或 DOCX 文件，不要求调用方预先选择业务类型。新表 `bid_documents` 独立保存文件 ID、规范化文件名、格式、SHA-256、统一文件名版本、上传时间、可空页数、MinIO 对象键和可空 `document_type`。`BidDocumentType` 只允许 `TENDER_DOCUMENT` 与 `DEVICE_PARAMETER_DOCUMENT`；本期没有解析能力，上传时必须保存 `NULL`，不得依据文件名或内容猜测类型，也不创建解析任务。
+`POST /api/v1/bid-documents` 是招标文件与器械参数文件共用的单文件上传入口，只接收 PDF 或 DOCX 文件，并要求调用方在 multipart 请求中同时提交必填 `document_type`。`BidDocumentType` 继续只允许 `TENDER_DOCUMENT` 与 `DEVICE_PARAMETER_DOCUMENT`；用户选择是类型的唯一来源，规范化文件名只用于文件版本序列和并发锁，不参与类型推断。`bid_documents` 继续统一保存两种文件的 ID、规范化文件名、格式、SHA-256、统一文件名版本、上传时间、可空页数、MinIO 对象键和枚举值，不修改表、索引、检查约束或迁移。数据库列保持可空仅为读取旧契约产生的历史记录，新上传响应中的类型仍为非空枚举。
 
 产品文档和投标输入文档复用 `DocumentUploadValidator` 的扩展名、媒体类型、PDF 签名、DOCX 必需 ZIP 成员、空文件、大小与 SHA-256 流式校验。产品上传的公开契约保持不变。投标输入对象使用独立 `bid-documents/` 内容寻址前缀，避免清理 `ori-documents/` 产品对象时误删；两个上传入口分别配置最大字节数和读取分块大小，默认均为 100 MiB 与 1 MiB。
 
-版本和幂等键在类型尚未识别时只能是规范化文件名：同名同 SHA-256 返回既有记录和 HTTP 200，同名内容变化在 PostgreSQL advisory lock 保护下创建下一版本并返回 HTTP 201。`(file_name, version)` 由数据库唯一约束兜底，类型后续回填不改变历史版本。PostgreSQL 是元数据权威源；MinIO 失败时不写元数据，数据库写入失败时允许留下确定性哈希对象，后续重试可安全覆盖或复用，不伪造跨资源事务。
+版本和幂等键继续使用规范化文件名与 SHA-256：同名同内容且类型相同返回既有记录和 HTTP 200；命中历史 `document_type=NULL` 时，在同一文件名锁事务中按本次用户选择补填后返回 HTTP 200，不创建新版本且不重复访问 MinIO。同名同内容但既有非空类型与本次选择不同时返回 HTTP 409，既不覆盖类型也不创建新版本；同名内容变化则在 PostgreSQL advisory lock 保护下创建带本次指定类型的下一版本并返回 HTTP 201。`(file_name, version)` 仍由数据库唯一约束兜底，未重新上传的历史空记录不做全表迁移。PostgreSQL 是元数据权威源；MinIO 失败时不写元数据，数据库写入失败时允许留下确定性哈希对象，后续重试可安全覆盖或复用，不伪造跨资源事务。
 
 ## 运行逻辑流程
 
-1. FastAPI 接收一个 multipart `file`，共享校验器剥离客户端路径、核对文件名长度与 PDF/DOCX 媒体类型，再按配置分块读取文件，限制总字节数并计算 SHA-256。
+1. FastAPI 接收必填 multipart `file` 与 `document_type`；缺少类型或传入两值枚举之外的字符串时由请求校验直接返回 HTTP 422，不进入上传用例。共享校验器剥离客户端路径、核对文件名长度与 PDF/DOCX 媒体类型，再按配置分块读取文件，限制总字节数并计算 SHA-256。
 2. PDF 必须以 `%PDF-` 开头；DOCX 只读取 ZIP 目录并确认 `[Content_Types].xml`、`_rels/.rels` 与 `word/document.xml` 存在，不解压用户内容。校验结束后文件流复位到开头。
-3. 用例按 `bid-document:{file_name}` 获取 PostgreSQL 事务级 advisory lock，查询同名同哈希记录；存在则直接返回原 ID、版本和 `document_type=null`，不重复访问 MinIO。
-4. 新内容在锁内读取同名最高版本并分配 `1` 或下一整数，把源字节流写入 `bid-documents/{hash前两位}/{sha256}.{pdf|docx}`，随后在同一数据库事务新增 `bid_documents` 元数据。
-5. HTTP 响应对新版本返回 201、幂等重试返回 200；两者都返回完整上传元数据和“等待后续类型识别与解析”提示，不包含 `analysis_id`、分析状态或 Worker 任务信息。
-6. Alembic `20260820_22` 创建可空类型列、两值检查约束、正版本与非负页数约束、文件名版本唯一约束和文件名哈希索引；降级只删除该新表，不影响产品文档、产品解析任务或 MinIO 对象。
+3. 校验成功后，用例直接采用用户提交的 `document_type`；文件名即使包含或缺少“招标文件”等文字也不会改变用户选择。
+4. 用例按 `bid-document:{file_name}` 获取 PostgreSQL 事务级 advisory lock 并查询同名同哈希记录：历史类型为空则只补填用户选择；非空且相同则幂等返回；非空但不同时抛出类型冲突并返回 HTTP 409。三条既有记录路径都不访问 MinIO，冲突路径也不改数据库。
+5. 未命中相同内容时，在锁内读取同名最高版本并分配 `1` 或下一整数，把源字节流写入 `bid-documents/{hash前两位}/{sha256}.{pdf|docx}`，随后在同一数据库事务新增带用户指定非空类型的 `bid_documents` 元数据。
+6. HTTP 响应对新版本返回 201、同类型幂等重试或历史空值补填返回 200；成功响应返回完整上传元数据和“已按用户指定类型保存，等待后续解析”提示，不包含 `analysis_id`、分析状态或 Worker 任务信息。OpenAPI 将请求与响应中的 `document_type` 声明为必填的两值枚举，由 Scalar 展示，并声明类型冲突的 409 响应。
+7. Alembic `20260820_22` 创建可空类型列、两值检查约束、正版本与非负页数约束、文件名版本唯一约束和文件名哈希索引；可空性仅承载历史兼容，降级只删除该新表，不影响产品文档、产品解析任务或 MinIO 对象。

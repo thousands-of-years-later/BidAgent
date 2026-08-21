@@ -10,7 +10,7 @@ from app.domain.ori_document import DocumentFormat
 
 
 class BidDocumentUploadResponse(BaseModel):
-    """待后续识别为招标文件或器械参数文件的上传元数据。"""
+    """已按用户指定业务类型保存的上传元数据。"""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -21,7 +21,7 @@ class BidDocumentUploadResponse(BaseModel):
     version: int
     upload_date: datetime
     page_count: int | None
-    document_type: BidDocumentType | None
+    document_type: BidDocumentType
     message: str
 
     @classmethod
