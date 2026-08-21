@@ -66,12 +66,15 @@ def test_normalize_preserves_titles_index_and_raw_json_mapping() -> None:
         document_id="doc-1",
         content_list=content_list,
         middle_json=middle_json,
+        parser_version="official-api-v4",
+        parser_backend="pipeline",
     )
 
     assert document.schema_version == "2.0"
     assert document.page_count == 2
     assert document.parser_name == "MinerU"
-    assert document.parser_version == "3.4.4"
+    assert document.parser_version == "official-api-v4"
+    assert document.parser_backend == "pipeline"
     assert document.pages[0].printed_page_label == "1"
     assert [block.type for block in document.pages[0].blocks] == [
         DocumentBlockType.TITLE,
@@ -101,6 +104,8 @@ def test_normalize_rejects_content_with_page_outside_middle_json() -> None:
             document_id="doc-1",
             content_list=content_list,
             middle_json=middle_json,
+            parser_version="official-api-v4",
+            parser_backend="pipeline",
         )
     except ValueError as error:
         assert "page" in str(error).lower()
@@ -140,6 +145,8 @@ def test_normalize_finds_nested_index_block_and_preserves_nested_pointer() -> No
         document_id="doc-1",
         content_list=[],
         middle_json=middle_json,
+        parser_version="official-api-v4",
+        parser_backend="pipeline",
     )
 
     index = document.pages[0].blocks[0]
@@ -164,6 +171,8 @@ def test_normalize_accepts_office_backend_pages_for_docx() -> None:
             "_version_name": "3.4.4",
             "pdf_info": [{"page_idx": 0, "para_blocks": []}],
         },
+        parser_version="official-api-v4",
+        parser_backend="office",
     )
 
     assert document.document_id == "docx-1"

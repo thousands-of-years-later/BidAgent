@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.infrastructure.db.base import Base
 from app.infrastructure.db.models.bid_document import BidDocumentModel
+from app.infrastructure.db.models.bid_document_section import (
+    BidDocumentSectionAnalysisModel,
+)
 from app.infrastructure.db.models.category_profile import (
     ProductCategoryBoundaryModel,
     ProductCategoryFeatureModel,

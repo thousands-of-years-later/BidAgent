@@ -16,9 +16,11 @@ from app.domain.document_ir import (
     DocumentBlockType,
     DocumentSourceLocatorKind,
 )
+from app.domain.docx_pagination import DocxPageLine, DocxPaginationEvidence
 from app.shared.constants import (
     DEFAULT_DOCX_MAX_ARCHIVE_MEMBERS,
     DEFAULT_DOCX_MAX_UNCOMPRESSED_BYTES,
+    DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE,
     DOCX_REQUIRED_ARCHIVE_MEMBERS,
 )
 
@@ -27,6 +29,10 @@ WORD_NAMESPACE: Final = "http://schemas.openxmlformats.org/wordprocessingml/2006
 NAMESPACES: Final = {"w": WORD_NAMESPACE}
 DOCUMENT_XML_MEMBER: Final = "word/document.xml"
 STYLES_XML_MEMBER: Final = "word/styles.xml"
+APP_PROPERTIES_XML_MEMBER: Final = "docProps/app.xml"
+EXTENDED_PROPERTIES_NAMESPACE: Final = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+)
 RELATIONSHIP_SUFFIX: Final = ".rels"
 XML_SUFFIX: Final = ".xml"
 DOCTYPE_MARKER: Final = b"<!DOCTYPE"
@@ -65,6 +71,9 @@ CHINESE_ENUMERATED_HEADING_PATTERN: Final = re.compile(
 PARENTHESIZED_HEADING_PATTERN: Final = re.compile(
     r"^\s*[（(](?P<numbering>\d{1,2})[）)]\s*"
 )
+PAGE_BREAK_TYPE: Final = "page"
+CONTINUOUS_SECTION_TYPE: Final = "continuous"
+OOXML_FALSE_VALUES: Final = frozenset({"0", "false", "off", "no"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +88,7 @@ class DocxStyleCatalog:
     """从 styles.xml 提取的标题级别与目录段落样式。"""
 
     heading_levels: dict[str, int]
-    toc_style_ids: frozenset[str]
+    toc_levels: dict[str, int]
 
 
 class DocxOOXMLExtractor:
@@ -96,14 +105,7 @@ class DocxOOXMLExtractor:
 
     def extract(self, stream: io.BufferedIOBase | io.BytesIO) -> DocxExtractionResult:
         """读取已校验 DOCX，不执行外部关系、宏或网络请求。"""
-        stream.seek(0)
-        source = stream.read()
-        if not isinstance(source, bytes) or not source:
-            raise ValueError("DOCX source must not be empty")
-        self._validate_archive(source)
-
-        # python-docx 提供包级兼容性校验；具体顺序和目录锚点由 OOXML 保留。
-        PythonDocxDocument(io.BytesIO(source))
+        source = self._read_validated_source(stream)
         with zipfile.ZipFile(io.BytesIO(source)) as archive:
             body_root = self._parse_xml(archive.read(DOCUMENT_XML_MEMBER))
             style_catalog = self._read_style_catalog(archive)
@@ -161,6 +163,247 @@ class DocxOOXMLExtractor:
             blocks=tuple(self._promote_static_toc_targets(blocks))
         )
 
+    def extract_paginated_lines(
+        self,
+        stream: io.BufferedIOBase | io.BytesIO,
+    ) -> DocxPaginationEvidence:
+        """提取本地分页行；只有存在可验证分页证据时才标记为可靠。"""
+        source = self._read_validated_source(stream)
+        with zipfile.ZipFile(io.BytesIO(source)) as archive:
+            body_root = self._parse_xml(archive.read(DOCUMENT_XML_MEMBER))
+            declared_page_count = self._declared_page_count(archive)
+
+        body = body_root.find("w:body", namespaces=NAMESPACES)
+        if body is None:
+            raise ValueError("DOCX document XML must contain a body")
+
+        has_rendered_page_break = body.find(
+            ".//w:lastRenderedPageBreak",
+            namespaces=NAMESPACES,
+        ) is not None
+        page_number = 1
+        page_break_count = 0
+        content_seen = False
+        lines: list[DocxPageLine] = []
+        for element in self._iter_body_elements(body):
+            if (
+                not has_rendered_page_break
+                and self._paragraph_starts_new_page(element)
+                and content_seen
+            ):
+                page_number += 1
+                page_break_count += 1
+
+            if element.tag == f"{{{WORD_NAMESPACE}}}p":
+                paragraph_lines, page_number, paragraph_break_count = (
+                    self._paragraph_paginated_lines(element, page_number)
+                )
+                lines.extend(paragraph_lines)
+                page_break_count += paragraph_break_count
+            elif element.tag == f"{{{WORD_NAMESPACE}}}tbl":
+                table_lines, page_number, table_break_count = (
+                    self._table_paginated_lines(element, page_number)
+                )
+                lines.extend(table_lines)
+                page_break_count += table_break_count
+
+            if lines:
+                content_seen = True
+            if (
+                not has_rendered_page_break
+                and self._paragraph_ends_section_page(element)
+            ):
+                page_number += 1
+                page_break_count += 1
+
+        pagination_reliable = self._pagination_is_reliable(
+            declared_page_count=declared_page_count,
+            computed_page_count=page_number,
+            has_rendered_page_break=has_rendered_page_break,
+            page_break_count=page_break_count,
+        )
+        return DocxPaginationEvidence(
+            lines=tuple(lines),
+            pagination_reliable=pagination_reliable,
+        )
+
+    def _read_validated_source(
+        self,
+        stream: io.BufferedIOBase | io.BytesIO,
+    ) -> bytes:
+        stream.seek(0)
+        source = stream.read()
+        if not isinstance(source, bytes) or not source:
+            raise ValueError("DOCX source must not be empty")
+        self._validate_archive(source)
+        # python-docx 提供包级兼容性校验；具体顺序和目录锚点由 OOXML 保留。
+        PythonDocxDocument(io.BytesIO(source))
+        return source
+
+    def _declared_page_count(self, archive: zipfile.ZipFile) -> int | None:
+        """读取 Word 保存时写入的总页数；该值只作为分页完整性辅助证据。"""
+        if APP_PROPERTIES_XML_MEMBER not in archive.namelist():
+            return None
+        root = self._parse_xml(archive.read(APP_PROPERTIES_XML_MEMBER))
+        pages = root.find(f"{{{EXTENDED_PROPERTIES_NAMESPACE}}}Pages")
+        if pages is None or pages.text is None:
+            return None
+        value = pages.text.strip()
+        if not value.isdigit() or int(value) < 1:
+            return None
+        return int(value)
+
+    def _paragraph_paginated_lines(
+        self,
+        paragraph: etree._Element,
+        initial_page_number: int,
+    ) -> tuple[list[DocxPageLine], int, int]:
+        """按节点顺序保留 Tab/换行，并在分页节点处切换物理页。"""
+        page_number = initial_page_number
+        page_break_count = 0
+        text_parts: list[str] = []
+        lines: list[DocxPageLine] = []
+        source_pointer = self._ooxml_path(paragraph)
+        page_break_without_text = False
+
+        def flush_line() -> None:
+            text = "".join(text_parts).strip()
+            text_parts.clear()
+            if text:
+                lines.append(
+                    DocxPageLine(
+                        physical_page_number=page_number,
+                        text=text,
+                        source_pointer=source_pointer,
+                    )
+                )
+
+        for node in paragraph.iter():
+            local_name = etree.QName(node).localname
+            if local_name == "t" and not self._inside_deleted_text(node):
+                if node.text:
+                    text_parts.append(node.text)
+                    page_break_without_text = False
+                continue
+            if local_name == "tab":
+                text_parts.append("\t")
+                page_break_without_text = False
+                continue
+            if local_name in {"cr", "br"}:
+                break_type = node.get(f"{{{WORD_NAMESPACE}}}type")
+                flush_line()
+                if local_name == "br" and break_type == PAGE_BREAK_TYPE:
+                    if not page_break_without_text:
+                        page_number += 1
+                        page_break_count += 1
+                    page_break_without_text = True
+                continue
+            if local_name == "lastRenderedPageBreak":
+                flush_line()
+                if not page_break_without_text:
+                    page_number += 1
+                    page_break_count += 1
+                page_break_without_text = True
+
+        flush_line()
+        return lines, page_number, page_break_count
+
+    def _table_paginated_lines(
+        self,
+        table: etree._Element,
+        initial_page_number: int,
+    ) -> tuple[list[DocxPageLine], int, int]:
+        """目录转为表格时以行为单位保留文字，并累计表格内分页节点。"""
+        page_number = initial_page_number
+        page_break_count = 0
+        lines: list[DocxPageLine] = []
+        for row in table.findall("./w:tr", namespaces=NAMESPACES):
+            row_text = " ".join(
+                text
+                for cell in row.findall("./w:tc", namespaces=NAMESPACES)
+                if (text := self._visible_text(cell))
+            ).strip()
+            if row_text:
+                lines.append(
+                    DocxPageLine(
+                        physical_page_number=page_number,
+                        text=row_text,
+                        source_pointer=self._ooxml_path(row),
+                    )
+                )
+            row_page_breaks = len(
+                row.findall(".//w:lastRenderedPageBreak", namespaces=NAMESPACES)
+            ) + len(
+                row.xpath(
+                    ".//w:br[@w:type=$page_type]",
+                    namespaces=NAMESPACES,
+                    page_type=PAGE_BREAK_TYPE,
+                )
+            )
+            page_number += row_page_breaks
+            page_break_count += row_page_breaks
+        return lines, page_number, page_break_count
+
+    @staticmethod
+    def _inside_deleted_text(element: etree._Element) -> bool:
+        return any(
+            ancestor.tag == f"{{{WORD_NAMESPACE}}}del"
+            for ancestor in element.iterancestors()
+        )
+
+    @classmethod
+    def _paragraph_starts_new_page(cls, element: etree._Element) -> bool:
+        if element.tag != f"{{{WORD_NAMESPACE}}}p":
+            return False
+        page_break_before = element.find(
+            "w:pPr/w:pageBreakBefore",
+            namespaces=NAMESPACES,
+        )
+        return cls._on_off_property_enabled(page_break_before)
+
+    @staticmethod
+    def _paragraph_ends_section_page(element: etree._Element) -> bool:
+        if element.tag != f"{{{WORD_NAMESPACE}}}p":
+            return False
+        section_properties = element.find("w:pPr/w:sectPr", namespaces=NAMESPACES)
+        if section_properties is None:
+            return False
+        section_type = section_properties.find("w:type", namespaces=NAMESPACES)
+        if section_type is None:
+            return True
+        value = section_type.get(f"{{{WORD_NAMESPACE}}}val", "").casefold()
+        return value != CONTINUOUS_SECTION_TYPE
+
+    @staticmethod
+    def _on_off_property_enabled(element: etree._Element | None) -> bool:
+        if element is None:
+            return False
+        value = element.get(f"{{{WORD_NAMESPACE}}}val")
+        return value is None or value.casefold() not in OOXML_FALSE_VALUES
+
+    @staticmethod
+    def _pagination_is_reliable(
+        *,
+        declared_page_count: int | None,
+        computed_page_count: int,
+        has_rendered_page_break: bool,
+        page_break_count: int,
+    ) -> bool:
+        """禁止在缺少自动分页或可核对总页数时猜测 DOCX 的前三页。"""
+        if has_rendered_page_break:
+            return True
+        if (
+            declared_page_count is not None
+            and declared_page_count <= DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE
+            and computed_page_count <= DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE
+        ):
+            return True
+        return (
+            declared_page_count is not None
+            and page_break_count > 0
+            and computed_page_count == declared_page_count
+        )
+
     def _validate_archive(self, source: bytes) -> None:
         if not zipfile.is_zipfile(io.BytesIO(source)):
             raise ValueError("DOCX source must be a ZIP archive")
@@ -198,10 +441,10 @@ class DocxOOXMLExtractor:
         archive: zipfile.ZipFile,
     ) -> DocxStyleCatalog:
         if STYLES_XML_MEMBER not in archive.namelist():
-            return DocxStyleCatalog(heading_levels={}, toc_style_ids=frozenset())
+            return DocxStyleCatalog(heading_levels={}, toc_levels={})
         root = self._parse_xml(archive.read(STYLES_XML_MEMBER))
         levels: dict[str, int] = {}
-        toc_style_ids: set[str] = set()
+        toc_levels: dict[str, int] = {}
         for style in root.findall("w:style", namespaces=NAMESPACES):
             style_id = style.get(f"{{{WORD_NAMESPACE}}}styleId")
             if not style_id:
@@ -215,7 +458,10 @@ class DocxOOXMLExtractor:
             if self._is_toc_style_name(style_id) or self._is_toc_style_name(
                 style_name
             ):
-                toc_style_ids.add(style_id)
+                toc_levels[style_id] = self._toc_style_level(
+                    style_id,
+                    style_name,
+                )
             outline_level = self._outline_level_value(
                 style.find("w:pPr/w:outlineLvl", namespaces=NAMESPACES)
             )
@@ -227,7 +473,7 @@ class DocxOOXMLExtractor:
                 levels[style_id] = int(match.group(1))
         return DocxStyleCatalog(
             heading_levels=levels,
-            toc_style_ids=frozenset(toc_style_ids),
+            toc_levels=toc_levels,
         )
 
     def _iter_body_elements(self, body: etree._Element):
@@ -265,12 +511,13 @@ class DocxOOXMLExtractor:
         if self._is_toc_paragraph(
             element,
             style_id,
-            style_catalog.toc_style_ids,
+            frozenset(style_catalog.toc_levels),
         ):
             return DocumentBlock(
                 id=self._block_id(block_index),
                 type=DocumentBlockType.INDEX,
                 text=text,
+                level=style_catalog.toc_levels.get(style_id or ""),
                 target_bookmark=target_bookmark,
                 source=source,
             )
@@ -323,6 +570,7 @@ class DocxOOXMLExtractor:
                     id=self._block_id(first_block_index),
                     type=DocumentBlockType.INDEX,
                     text=heading,
+                    level=self._static_heading_level(heading),
                     source=self._source_for_element(element),
                 ),
             )
@@ -344,6 +592,7 @@ class DocxOOXMLExtractor:
                     id=self._block_id(first_block_index + len(blocks)),
                     type=DocumentBlockType.INDEX,
                     text=heading,
+                    level=self._static_heading_level(heading),
                     source=self._source_for_element(row),
                 )
             )
@@ -519,6 +768,16 @@ class DocxOOXMLExtractor:
     def _is_toc_style_name(value: str) -> bool:
         normalized = STATIC_TOC_WHITESPACE_PATTERN.sub("", value).casefold()
         return TOC_STYLE_NAME_PATTERN.fullmatch(normalized) is not None
+
+    @staticmethod
+    def _toc_style_level(style_id: str, style_name: str) -> int:
+        """从 TOC/目录样式末尾数字读取一基目录层级，无数字时按一级。"""
+        for value in (style_name, style_id):
+            normalized = STATIC_TOC_WHITESPACE_PATTERN.sub("", value).casefold()
+            digits = "".join(character for character in normalized if character.isdigit())
+            if digits:
+                return min(max(int(digits), 1), MAX_HEADING_LEVEL)
+        return 1
 
     @staticmethod
     def _is_toc_paragraph(

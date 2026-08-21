@@ -14,7 +14,8 @@ test_upload_docx_and_print_parsed_products），各自读取格式专用环境�
   MinerU 的 Office 后端。
 
 运行前提（与 doc/产品文档型号判定.md 一致）：
-- PostgreSQL、MinIO、MinerU 已启动，数据库迁移已执行；
+- PostgreSQL、MinIO 已启动，数据库迁移已执行；
+- PDF 测试还需可访问互联网，且 .env 配置 MINERU_API_TOKEN；
 - .env 中配置了 DEEPSEEK_API_KEY；
 - 请先停止 product_scope_worker，本测试在进程内直接执行流水线，
   避免与 Worker 争抢同一分析任务。
@@ -300,17 +301,27 @@ class TestProductDocumentScopeE2E:
 
 async def _run_pdf_e2e(document_path: Path, settings: Settings) -> None:
     """按 PDF 流水线执行：只构建 MinerU 解析器，不接触 DOCX 解析。"""
+    if settings.mineru_api_token is None:
+        pytest.skip("MINERU_API_TOKEN is not configured in .env")
     storage = build_minio_object_storage(settings)
     parser = MinerUDocumentParser(
         storage=storage,
         client=MinerUApiClient(
             base_url=settings.mineru_base_url,
-            backend=settings.mineru_backend,
+            api_token=settings.mineru_api_token,
+            model_version=settings.mineru_model_version,
+            language=settings.mineru_language,
+            is_ocr=settings.mineru_is_ocr,
+            enable_formula=settings.mineru_enable_formula,
+            enable_table=settings.mineru_enable_table,
             connect_timeout_seconds=settings.mineru_connect_timeout_seconds,
             read_timeout_seconds=settings.mineru_read_timeout_seconds,
+            upload_timeout_seconds=settings.mineru_upload_timeout_seconds,
             poll_interval_seconds=settings.mineru_poll_interval_seconds,
             task_timeout_seconds=settings.mineru_task_timeout_seconds,
             max_result_bytes=settings.mineru_max_result_bytes,
+            max_retries=settings.mineru_max_retries,
+            retry_backoff_seconds=settings.mineru_retry_backoff_seconds,
         ),
     )
     await _run_analysis(
@@ -826,8 +837,8 @@ def _failure_hint(error: Exception) -> str:
     """按异常类型输出外部依赖故障的定位提示。"""
     if isinstance(error, RuntimeError):
         return (
-            "  提示: 如为 MinerU 任务失败，请检查容器日志确认模型是否完整，"
-            "例如: docker logs bid-agent-mineru-1 --tail 50"
+            "  提示: 如为 MinerU 任务失败，请检查官方 API Token、额度、"
+            "远程服务状态和网络连通性"
         )
     if isinstance(error, ValueError):
         return (
@@ -882,7 +893,10 @@ def _print_header(document_path: Path, requires_mineru: bool) -> None:
     _print("产品文档型号判定 · 端到端测试")
     _print(f"  文档: {document_path}")
     if requires_mineru:
-        _print("  请确认 PostgreSQL/MinIO/MinerU 已启动且 product_scope_worker 未运行")
+        _print(
+            "  请确认 PostgreSQL/MinIO 已启动、官方 MinerU API 可访问，"
+            "且 product_scope_worker 未运行"
+        )
     else:
         _print(
             "  请确认 PostgreSQL/MinIO 已启动且 product_scope_worker 未运行"

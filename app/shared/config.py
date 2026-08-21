@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 from decimal import Decimal
+from pathlib import Path
 
 from pydantic import AliasChoices, Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,12 +59,19 @@ from app.shared.constants import (
     DEFAULT_RERANK_RETRY_BACKOFF_SECONDS,
     DEFAULT_RERANK_TIMEOUT_SECONDS,
     DEFAULT_MINERU_BASE_URL,
-    DEFAULT_MINERU_BACKEND,
     DEFAULT_MINERU_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_MINERU_ENABLE_FORMULA,
+    DEFAULT_MINERU_ENABLE_TABLE,
+    DEFAULT_MINERU_IS_OCR,
+    DEFAULT_MINERU_LANGUAGE,
+    DEFAULT_MINERU_MAX_RETRIES,
     DEFAULT_MINERU_MAX_RESULT_BYTES,
+    DEFAULT_MINERU_MODEL_VERSION,
     DEFAULT_MINERU_POLL_INTERVAL_SECONDS,
     DEFAULT_MINERU_READ_TIMEOUT_SECONDS,
+    DEFAULT_MINERU_RETRY_BACKOFF_SECONDS,
     DEFAULT_MINERU_TASK_TIMEOUT_SECONDS,
+    DEFAULT_MINERU_UPLOAD_TIMEOUT_SECONDS,
     DEFAULT_MODEL_SCOPE_MAX_ARTIFACT_BYTES,
     DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
     DEFAULT_MODEL_SCOPE_WORKER_HEARTBEAT_SECONDS,
@@ -73,9 +80,13 @@ from app.shared.constants import (
     DEFAULT_SCOPE_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_SCOPE_WORKER_LEASE_SECONDS,
     DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_BID_SECTION_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_BID_SECTION_WORKER_LEASE_SECONDS,
+    DEFAULT_BID_SECTION_WORKER_POLL_INTERVAL_SECONDS,
     DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH,
     MAX_EMBEDDING_BATCH_SIZE,
     SUPPORTED_EMBEDDING_DIMENSIONS,
+    SUPPORTED_MINERU_MODEL_VERSIONS,
 )
 
 
@@ -143,9 +154,30 @@ class Settings(BaseSettings):
         default=DEFAULT_MINERU_BASE_URL,
         validation_alias="MINERU_BASE_URL",
     )
-    mineru_backend: str = Field(
-        default=DEFAULT_MINERU_BACKEND,
-        validation_alias="MINERU_BACKEND",
+    mineru_api_token: SecretStr | None = Field(
+        default=None,
+        validation_alias="MINERU_API_TOKEN",
+    )
+    mineru_model_version: str = Field(
+        default=DEFAULT_MINERU_MODEL_VERSION,
+        validation_alias="MINERU_MODEL_VERSION",
+    )
+    mineru_language: str = Field(
+        default=DEFAULT_MINERU_LANGUAGE,
+        validation_alias="MINERU_LANGUAGE",
+        min_length=1,
+    )
+    mineru_is_ocr: bool = Field(
+        default=DEFAULT_MINERU_IS_OCR,
+        validation_alias="MINERU_IS_OCR",
+    )
+    mineru_enable_formula: bool = Field(
+        default=DEFAULT_MINERU_ENABLE_FORMULA,
+        validation_alias="MINERU_ENABLE_FORMULA",
+    )
+    mineru_enable_table: bool = Field(
+        default=DEFAULT_MINERU_ENABLE_TABLE,
+        validation_alias="MINERU_ENABLE_TABLE",
     )
     mineru_connect_timeout_seconds: float = Field(
         default=DEFAULT_MINERU_CONNECT_TIMEOUT_SECONDS,
@@ -155,6 +187,11 @@ class Settings(BaseSettings):
     mineru_read_timeout_seconds: float = Field(
         default=DEFAULT_MINERU_READ_TIMEOUT_SECONDS,
         validation_alias="MINERU_READ_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    mineru_upload_timeout_seconds: float = Field(
+        default=DEFAULT_MINERU_UPLOAD_TIMEOUT_SECONDS,
+        validation_alias="MINERU_UPLOAD_TIMEOUT_SECONDS",
         gt=0,
     )
     mineru_poll_interval_seconds: float = Field(
@@ -171,6 +208,16 @@ class Settings(BaseSettings):
         default=DEFAULT_MINERU_MAX_RESULT_BYTES,
         validation_alias="MINERU_MAX_RESULT_BYTES",
         gt=0,
+    )
+    mineru_max_retries: int = Field(
+        default=DEFAULT_MINERU_MAX_RETRIES,
+        validation_alias="MINERU_MAX_RETRIES",
+        ge=0,
+    )
+    mineru_retry_backoff_seconds: float = Field(
+        default=DEFAULT_MINERU_RETRY_BACKOFF_SECONDS,
+        validation_alias="MINERU_RETRY_BACKOFF_SECONDS",
+        ge=0,
     )
     deepseek_base_url: str = Field(
         default=DEFAULT_DEEPSEEK_BASE_URL,
@@ -369,6 +416,21 @@ class Settings(BaseSettings):
         validation_alias="SCOPE_WORKER_HEARTBEAT_SECONDS",
         gt=0,
     )
+    bid_section_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_BID_SECTION_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="BID_SECTION_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    bid_section_worker_lease_seconds: float = Field(
+        default=DEFAULT_BID_SECTION_WORKER_LEASE_SECONDS,
+        validation_alias="BID_SECTION_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    bid_section_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_BID_SECTION_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="BID_SECTION_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
     model_scope_spooled_memory_bytes: int = Field(
         default=DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
         validation_alias="MODEL_SCOPE_SPOOLED_MEMORY_BYTES",
@@ -401,7 +463,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_embedding_configuration(self) -> Settings:
-        """保证远程地址与密钥成组出现，并限制为模型实际支持的维度。"""
+        """统一校验 MinerU、Embedding、Rerank 与 Worker 的跨字段约束。"""
+        if self.mineru_model_version not in SUPPORTED_MINERU_MODEL_VERSIONS:
+            raise ValueError("MINERU_MODEL_VERSION is not supported")
+        if not self.mineru_language.strip():
+            raise ValueError("MINERU_LANGUAGE must not be blank")
         if (self.embedding_base_url is None) != (self.embedding_api_key is None):
             raise ValueError(
                 "EMBEDDING_BASE_URL and EMBEDDING_API_KEY must be configured together"
@@ -451,6 +517,10 @@ class Settings(BaseSettings):
             raise ValueError("PRODUCT_CATEGORY_RAG_RERANK_TOP_N must not exceed retrieval top-k")
         if self.product_category_worker_heartbeat_seconds >= self.product_category_worker_lease_seconds:
             raise ValueError("PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS must be less than lease seconds")
+        if self.bid_section_worker_heartbeat_seconds >= self.bid_section_worker_lease_seconds:
+            raise ValueError(
+                "BID_SECTION_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
         return self
 
 

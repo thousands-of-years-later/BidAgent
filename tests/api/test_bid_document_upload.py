@@ -14,6 +14,10 @@ from starlette.datastructures import UploadFile
 from app.api.dependencies import get_upload_bid_document_handler
 from app.application.ingest_bid_document import UploadBidDocumentHandler
 from app.domain.bid_document import BidDocument, BidDocumentType
+from app.domain.bid_document_section import (
+    BidDocumentSectionAnalysis,
+    BidDocumentSectionAnalysisStatus,
+)
 from app.domain.ori_document import DocumentFormat
 from app.main import create_app
 from app.shared.exceptions import ObjectStorageUnavailableError, PersistenceError
@@ -113,6 +117,27 @@ class FakeObjectStorage:
         return object_key
 
 
+class FakeBidDocumentSectionAnalysisRepository:
+    def __init__(self) -> None:
+        self.analyses: dict[UUID, BidDocumentSectionAnalysis] = {}
+
+    async def create_or_get(
+        self,
+        document_id: UUID,
+    ) -> BidDocumentSectionAnalysis:
+        if document_id not in self.analyses:
+            self.analyses[document_id] = BidDocumentSectionAnalysis(
+                id=uuid4(),
+                document_id=document_id,
+                status=BidDocumentSectionAnalysisStatus.QUEUED,
+                version=1,
+                attempt_count=0,
+                created_at=FIXED_UPLOAD_DATE,
+                updated_at=FIXED_UPLOAD_DATE,
+            )
+        return self.analyses[document_id]
+
+
 def _client(
     *,
     storage_failure: bool = False,
@@ -126,6 +151,7 @@ def _client(
     storage = storage or FakeObjectStorage(should_fail=storage_failure)
     handler = UploadBidDocumentHandler(
         repository=repository,
+        analysis_repository=FakeBidDocumentSectionAnalysisRepository(),
         object_storage=storage,
         max_upload_size_bytes=1024,
         upload_chunk_size_bytes=8,
@@ -182,11 +208,13 @@ def test_upload_uses_user_selected_type_and_preserves_idempotent_statuses() -> N
     assert body["version"] == 1
     assert body["page_count"] is None
     assert body["document_type"] == "DEVICE_PARAMETER_DOCUMENT"
-    assert body["message"] == "文件上传成功，已按用户指定类型保存，等待后续解析。"
-    assert "analysis_id" not in body
-    assert "analysis_status" not in body
+    assert body["message"] == "文件上传成功，已按用户指定类型保存。"
+    assert body["analysis_id"] is None
+    assert body["analysis_status"] is None
     assert retry.json()["id"] == body["id"]
     assert tender.json()["document_type"] == "TENDER_DOCUMENT"
+    assert tender.json()["analysis_id"] is not None
+    assert tender.json()["analysis_status"] == "QUEUED"
 
 
 def test_upload_docx_returns_detected_docx_file_format() -> None:

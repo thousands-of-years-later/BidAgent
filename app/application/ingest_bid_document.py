@@ -9,8 +9,12 @@ from starlette.datastructures import UploadFile
 
 from app.application.document_upload import DocumentUploadValidator
 from app.application.ports.bid_document_repository import BidDocumentRepository
+from app.application.ports.bid_document_section_analysis_repository import (
+    BidDocumentSectionAnalysisRepository,
+)
 from app.application.ports.object_storage import ObjectStorage
 from app.domain.bid_document import BidDocument, BidDocumentType
+from app.domain.bid_document_section import BidDocumentSectionAnalysis
 from app.shared.constants import (
     BID_DOCUMENT_OBJECT_KEY_PREFIX,
     DEFAULT_MAX_UPLOAD_SIZE_BYTES,
@@ -43,6 +47,7 @@ class UploadBidDocumentResult:
 
     document: BidDocument
     created: bool
+    section_analysis: BidDocumentSectionAnalysis | None
 
 
 class UploadBidDocumentHandler:
@@ -51,6 +56,7 @@ class UploadBidDocumentHandler:
     def __init__(
         self,
         repository: BidDocumentRepository,
+        analysis_repository: BidDocumentSectionAnalysisRepository,
         object_storage: ObjectStorage,
         max_upload_size_bytes: int = DEFAULT_MAX_UPLOAD_SIZE_BYTES,
         upload_chunk_size_bytes: int = DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
@@ -58,6 +64,7 @@ class UploadBidDocumentHandler:
         new_id: Callable[[], UUID] = uuid4,
     ) -> None:
         self._repository = repository
+        self._analysis_repository = analysis_repository
         self._object_storage = object_storage
         self._validator = DocumentUploadValidator(
             max_upload_size_bytes=max_upload_size_bytes,
@@ -91,7 +98,11 @@ class UploadBidDocumentHandler:
                     raise BidDocumentTypeConflictError(
                         BID_DOCUMENT_TYPE_CONFLICT_MESSAGE
                     )
-                return UploadBidDocumentResult(document=existing, created=False)
+                return UploadBidDocumentResult(
+                    document=existing,
+                    created=False,
+                    section_analysis=await self._ensure_section_analysis(existing),
+                )
 
             latest_version = await self._repository.get_latest_version(upload.file_name)
             version = (
@@ -118,4 +129,17 @@ class UploadBidDocumentHandler:
                 document_type=command.document_type,
             )
             persisted = await self._repository.add(document)
-            return UploadBidDocumentResult(document=persisted, created=True)
+            return UploadBidDocumentResult(
+                document=persisted,
+                created=True,
+                section_analysis=await self._ensure_section_analysis(persisted),
+            )
+
+    async def _ensure_section_analysis(
+        self,
+        document: BidDocument,
+    ) -> BidDocumentSectionAnalysis | None:
+        """仅为招标文件在当前上传事务内幂等创建章节任务。"""
+        if document.document_type is not BidDocumentType.TENDER_DOCUMENT:
+            return None
+        return await self._analysis_repository.create_or_get(document.id)

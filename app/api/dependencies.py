@@ -16,6 +16,10 @@ from app.application.classify_product_model_scope import (
 )
 from app.application.ingest_document import UploadProductDocumentHandler
 from app.application.ingest_bid_document import UploadBidDocumentHandler
+from app.application.classify_bid_document_section import (
+    GetBidDocumentSectionAnalysisHandler,
+    RetryBidDocumentSectionAnalysisHandler,
+)
 from app.application.classify_product_category import (
     GetProductCategoryClassificationHandler,
     GetProductCategoryClassificationHistoryHandler,
@@ -27,6 +31,9 @@ from app.infrastructure.db.repositories.ori_document_repository import (
 )
 from app.infrastructure.db.repositories.bid_document_repository import (
     SqlAlchemyBidDocumentRepository,
+)
+from app.infrastructure.db.repositories.bid_document_section_repository import (
+    SqlAlchemyBidDocumentSectionAnalysisRepository,
 )
 from app.infrastructure.db.repositories.product_scope_analysis_repository import (
     SqlAlchemyProductScopeAnalysisRepository,
@@ -65,9 +72,26 @@ def get_upload_bid_document_handler(
     """组装只持久化源文件、不启动解析任务的投标输入上传用例。"""
     return UploadBidDocumentHandler(
         repository=SqlAlchemyBidDocumentRepository(session),
+        analysis_repository=SqlAlchemyBidDocumentSectionAnalysisRepository(session),
         object_storage=build_minio_object_storage(settings),
         max_upload_size_bytes=settings.bid_document_max_upload_size_bytes,
         upload_chunk_size_bytes=settings.bid_document_upload_chunk_size_bytes,
+    )
+
+
+def get_bid_document_section_analysis_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDocumentSectionAnalysisHandler:
+    return GetBidDocumentSectionAnalysisHandler(
+        SqlAlchemyBidDocumentSectionAnalysisRepository(session)
+    )
+
+
+def get_bid_document_section_analysis_retry_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> RetryBidDocumentSectionAnalysisHandler:
+    return RetryBidDocumentSectionAnalysisHandler(
+        SqlAlchemyBidDocumentSectionAnalysisRepository(session)
     )
 
 

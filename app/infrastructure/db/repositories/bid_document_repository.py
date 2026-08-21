@@ -61,6 +61,15 @@ class SqlAlchemyBidDocumentRepository:
         except SQLAlchemyError as error:
             raise PersistenceError("Bid document version lookup failed") from error
 
+    async def get_by_id(self, document_id: UUID) -> BidDocument | None:
+        statement = select(BidDocumentModel).where(BidDocumentModel.id == document_id)
+        try:
+            async with self._transaction():
+                model = await self._session.scalar(statement)
+        except SQLAlchemyError as error:
+            raise PersistenceError("Bid document lookup failed") from error
+        return self._to_domain(model) if model is not None else None
+
     async def add(self, document: BidDocument) -> BidDocument:
         model = BidDocumentModel(
             id=document.id,
@@ -107,6 +116,35 @@ class SqlAlchemyBidDocumentRepository:
         if model is None:
             raise PersistenceError("Bid document type backfill target was not found")
         return self._to_domain(model)
+
+    async def update_page_count(
+        self,
+        document_id: UUID,
+        page_count: int | None,
+    ) -> BidDocument:
+        statement = (
+            update(BidDocumentModel)
+            .where(BidDocumentModel.id == document_id)
+            .values(page_count=page_count)
+            .returning(BidDocumentModel)
+        )
+        try:
+            async with self._transaction():
+                model = await self._session.scalar(statement)
+        except SQLAlchemyError as error:
+            raise PersistenceError("Bid document page count update failed") from error
+        if model is None:
+            raise PersistenceError("Bid document page count target was not found")
+        return self._to_domain(model)
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        """上传锁内复用事务，后台查询和更新使用独立短事务。"""
+        if self._session.in_transaction():
+            yield
+            return
+        async with self._session.begin():
+            yield
 
     @staticmethod
     def _to_domain(model: BidDocumentModel) -> BidDocument:

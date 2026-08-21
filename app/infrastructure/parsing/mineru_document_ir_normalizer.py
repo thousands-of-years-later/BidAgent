@@ -19,7 +19,7 @@ MIDDLE_JSON_ARTIFACT_NAME = "middle.json"
 
 
 class MinerUDocumentIRNormalizer:
-    """把 MinerU 3.4.4 的两个 JSON 产物转换成稳定业务契约。"""
+    """把 MinerU 官方 API 的布局与内容 JSON 转换成稳定业务契约。"""
 
     def normalize(
         self,
@@ -27,7 +27,13 @@ class MinerUDocumentIRNormalizer:
         document_id: str,
         content_list: list[dict[str, Any]],
         middle_json: dict[str, Any],
+        parser_version: str,
+        parser_backend: str,
     ) -> DocumentIR:
+        if not parser_version.strip():
+            raise ValueError("MinerU parser version must not be blank")
+        if not parser_backend.strip():
+            raise ValueError("MinerU parser backend must not be blank")
         pdf_info = middle_json.get("pdf_info")
         if not isinstance(pdf_info, list) or not pdf_info:
             raise ValueError("MinerU middle JSON must contain at least one page")
@@ -59,8 +65,9 @@ class MinerUDocumentIRNormalizer:
             schema_version=DOCUMENT_IR_SCHEMA_VERSION,
             document_id=document_id,
             parser_name=MINERU_PARSER_NAME,
-            parser_version=str(middle_json.get("_version_name") or "unknown"),
-            parser_backend=str(middle_json.get("_backend") or "unknown"),
+            # SaaS layout.json 不保证返回开源版的版本元字段，因此由客户端提供。
+            parser_version=parser_version,
+            parser_backend=parser_backend,
             pages=pages,
         )
 

@@ -45,7 +45,8 @@
 
 - PostgreSQL：保存文档元数据、任务状态、结论、证据审计、人工审核、类别画像和向量元数据。
 - MinIO：保存原始 PDF/DOCX、MinerU JSON、DocumentIR 和逐块型号范围派生 JSON。
-- MinerU 3.4.4：仅解析 PDF；DOCX 不调用 MinerU Office 后端。
+- MinerU 官方精准解析 API v4：远程 `pipeline` 仅解析 PDF；DOCX 不调用
+  MinerU Office 后端，本项目不下载或挂载 MinerU 模型。
 - DeepSeek：执行第一阶段范围判断和第二阶段正文范围判断；标题型号由程序确定性匹配提取，不调用 LLM。
 - Elasticsearch：保存和检索类别向量值；PostgreSQL 不保存向量列，也不执行向量距离查询。
 
@@ -104,7 +105,9 @@
 2. 首先把去除扩展名的文件名作为文档标题发送给 LLM。
 3. 标题得到合法 SINGLE 或 MULTIPLE 后立即完成父任务；标题直接得到 MULTIPLE 时可以暂时没有 DocumentIR。
 4. 标题无法确定时进入全文解析：
-   - PDF 使用 MinerU 3.4.4，保存 middle.json、content_list.json 和 DocumentIR v2.0。
+   - PDF 使用 MinerU 官方精准解析 API v4；签名上传后轮询远程 `pipeline`，
+     将 SaaS layout.json 规范化保存为 middle.json，并保存 content_list.json 与
+     DocumentIR v2.0。
    - DOCX 使用本地受限 OOXML 解析，保存 DocumentIR v2.0，不调用 MinerU。
 5. PDF 首先分析前 10 个物理页的标题和目录候选，仍未知时分析完整前 20 页。
 6. DOCX 按文档顺序合并目录项和正文标题，增量分析第 1–10、11–20、21–30 个结构候选，不重复发送前一窗口。

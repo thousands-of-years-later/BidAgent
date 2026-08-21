@@ -24,6 +24,9 @@ class BidDocumentRepository(Protocol):
     async def get_latest_version(self, file_name: str) -> int | None:
         """查询统一文件名版本序列中的最高版本。"""
 
+    async def get_by_id(self, document_id: UUID) -> BidDocument | None:
+        """按主键读取解析流程所需的源文档。"""
+
     async def add(self, document: BidDocument) -> BidDocument:
         """在当前文件名锁事务中持久化一个新版本。"""
 
@@ -33,3 +36,10 @@ class BidDocumentRepository(Protocol):
         document_type: BidDocumentType,
     ) -> BidDocument:
         """在当前文件名锁事务中补填一条历史记录的空类型。"""
+
+    async def update_page_count(
+        self,
+        document_id: UUID,
+        page_count: int | None,
+    ) -> BidDocument:
+        """保存解析器确认的物理页数；DOCX 保持为空。"""

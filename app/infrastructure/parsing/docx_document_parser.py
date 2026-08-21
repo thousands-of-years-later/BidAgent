@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import tempfile
 
-from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.application.ports.document_parser import ParsableDocument, ParsedDocumentArtifacts
 from app.application.ports.object_storage import ObjectStorage
 from app.domain.document_ir import (
     DocumentBlock,
@@ -11,7 +11,7 @@ from app.domain.document_ir import (
     DocumentPage,
     DocumentPaginationKind,
 )
-from app.domain.ori_document import DocumentFormat, OriDocument
+from app.domain.ori_document import DocumentFormat
 from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
 
@@ -19,7 +19,7 @@ DOCX_PARSER_NAME = "python-docx"
 DOCX_PARSER_VERSION = "1.1"
 DOCX_PARSER_BACKEND = "ooxml"
 DOCX_DOCUMENT_IR_SCHEMA_VERSION = "2.0"
-DOCX_ARTIFACT_PREFIX = "product-scope"
+DEFAULT_DOCX_ARTIFACT_PREFIX = "product-scope"
 DOCX_ARTIFACT_DIRECTORY = f"docx-ooxml-{DOCX_PARSER_VERSION}"
 DOCUMENT_IR_FILE_NAME_TEMPLATE = "document_ir-v{schema_version}.json"
 DEFAULT_SPOOLED_DOCUMENT_MEMORY_BYTES = 8 * 1024 * 1024
@@ -34,12 +34,16 @@ class DocxDocumentParser:
         storage: ObjectStorage,
         extractor: DocxOOXMLExtractor | None = None,
         spooled_document_memory_bytes: int = DEFAULT_SPOOLED_DOCUMENT_MEMORY_BYTES,
+        artifact_prefix: str = DEFAULT_DOCX_ARTIFACT_PREFIX,
     ) -> None:
         self._storage = storage
         self._extractor = extractor or DocxOOXMLExtractor()
         self._spooled_document_memory_bytes = spooled_document_memory_bytes
+        self._artifact_prefix = artifact_prefix.strip("/")
+        if not self._artifact_prefix:
+            raise ValueError("artifact_prefix must not be blank")
 
-    async def parse(self, document: OriDocument) -> ParsedDocumentArtifacts:
+    async def parse(self, document: ParsableDocument) -> ParsedDocumentArtifacts:
         """解析 DOCX 正文；物理页数未知时不伪造或持久化页数。"""
         if document.file_format is not DocumentFormat.DOCX:
             raise ValueError("DocxDocumentParser only supports DOCX documents")
@@ -61,7 +65,7 @@ class DocxDocumentParser:
             pages=self._structural_units(extraction.blocks),
         )
         artifact_prefix = (
-            f"{DOCX_ARTIFACT_PREFIX}/{document.id}/{DOCX_ARTIFACT_DIRECTORY}"
+            f"{self._artifact_prefix}/{document.id}/{DOCX_ARTIFACT_DIRECTORY}"
         )
         document_ir_key = await self._storage.put_json(
             f"{artifact_prefix}/"

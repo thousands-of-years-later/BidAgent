@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import tempfile
 
-from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.application.ports.document_parser import ParsableDocument, ParsedDocumentArtifacts
 from app.application.ports.object_storage import ObjectStorage
-from app.domain.ori_document import DocumentFormat, OriDocument
+from app.domain.ori_document import DocumentFormat
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
 from app.infrastructure.parsing.mineru_document_ir_normalizer import (
     MinerUDocumentIRNormalizer,
 )
 
 
-PARSER_ARTIFACT_PREFIX = "product-scope"
+DEFAULT_PARSER_ARTIFACT_PREFIX = "product-scope"
 DOCUMENT_IR_FILE_NAME_TEMPLATE = "document_ir-v{schema_version}.json"
 DEFAULT_SPOOLED_PDF_MEMORY_BYTES = 8 * 1024 * 1024
 
 
 class MinerUDocumentParser:
-    """从 MinIO 取得源文档，调用 MinerU 并保存全部可追溯 JSON 产物。"""
+    """从对象存储取得 PDF，调用官方 MinerU 并保存可追溯 JSON 产物。"""
 
     def __init__(
         self,
@@ -26,13 +26,17 @@ class MinerUDocumentParser:
         client: MinerUApiClient,
         normalizer: MinerUDocumentIRNormalizer | None = None,
         spooled_pdf_memory_bytes: int = DEFAULT_SPOOLED_PDF_MEMORY_BYTES,
+        artifact_prefix: str = DEFAULT_PARSER_ARTIFACT_PREFIX,
     ) -> None:
         self._storage = storage
         self._client = client
         self._normalizer = normalizer or MinerUDocumentIRNormalizer()
         self._spooled_pdf_memory_bytes = spooled_pdf_memory_bytes
+        self._artifact_prefix = artifact_prefix.strip("/")
+        if not self._artifact_prefix:
+            raise ValueError("artifact_prefix must not be blank")
 
-    async def parse(self, document: OriDocument) -> ParsedDocumentArtifacts:
+    async def parse(self, document: ParsableDocument) -> ParsedDocumentArtifacts:
         """解析整份源文档；超过内存阈值时临时流自动落盘并在结束时删除。"""
         if document.file_format is not DocumentFormat.PDF:
             raise ValueError("MinerUDocumentParser only supports PDF documents")
@@ -52,10 +56,12 @@ class MinerUDocumentParser:
             document_id=str(document.id),
             content_list=result.content_list,
             middle_json=result.middle_json,
+            parser_version=result.parser_version,
+            parser_backend=result.parser_backend,
         )
         parser_version = self._safe_path_component(document_ir.parser_version)
         artifact_prefix = (
-            f"{PARSER_ARTIFACT_PREFIX}/{document.id}/mineru-{parser_version}"
+            f"{self._artifact_prefix}/{document.id}/mineru-{parser_version}"
         )
         middle_key = await self._storage.put_json(
             f"{artifact_prefix}/middle.json", result.middle_json

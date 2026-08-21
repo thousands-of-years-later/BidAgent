@@ -158,18 +158,30 @@ class ProductModelScopeWorker:
 
 
 def build_product_model_scope_worker(settings: Settings) -> ProductModelScopeWorker:
-    """组装独立后续任务 Worker；依赖由调用方手动准备且运行时不下载。"""
+    """组装独立后续任务 Worker；PDF 只调用 MinerU 官方远程 API。"""
     if settings.deepseek_api_key is None:
         raise RuntimeError("DEEPSEEK_API_KEY must be configured for model scope worker")
+    if settings.mineru_api_token is None:
+        raise RuntimeError(
+            "MINERU_API_TOKEN must be configured for model scope worker"
+        )
     storage = build_minio_object_storage(settings)
     mineru_client = MinerUApiClient(
         base_url=settings.mineru_base_url,
-        backend=settings.mineru_backend,
+        api_token=settings.mineru_api_token,
+        model_version=settings.mineru_model_version,
+        language=settings.mineru_language,
+        is_ocr=settings.mineru_is_ocr,
+        enable_formula=settings.mineru_enable_formula,
+        enable_table=settings.mineru_enable_table,
         connect_timeout_seconds=settings.mineru_connect_timeout_seconds,
         read_timeout_seconds=settings.mineru_read_timeout_seconds,
+        upload_timeout_seconds=settings.mineru_upload_timeout_seconds,
         poll_interval_seconds=settings.mineru_poll_interval_seconds,
         task_timeout_seconds=settings.mineru_task_timeout_seconds,
         max_result_bytes=settings.mineru_max_result_bytes,
+        max_retries=settings.mineru_max_retries,
+        retry_backoff_seconds=settings.mineru_retry_backoff_seconds,
     )
     parser = FormatRoutingDocumentParser(
         pdf_parser=MinerUDocumentParser(storage=storage, client=mineru_client),

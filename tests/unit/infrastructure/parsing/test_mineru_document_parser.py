@@ -41,15 +41,13 @@ class FakeMinerUClient:
         self.received = stream.read()
         return MinerUParseResult(
             middle_json={
-                "_backend": (
-                    "office" if file_format is DocumentFormat.DOCX else "pipeline"
-                ),
-                "_version_name": "3.4.4",
                 "pdf_info": [{"page_idx": 0, "para_blocks": []}],
             },
             content_list=[
                 {"type": "text", "text": "ECG-A", "page_idx": 0}
             ],
+            parser_version="official-api-v4",
+            parser_backend="pipeline",
         )
 
 
@@ -72,7 +70,7 @@ async def test_parser_streams_source_and_persists_raw_and_normalized_json() -> N
 
     artifacts = await parser.parse(document)
 
-    prefix = f"product-scope/{document_id}/mineru-3.4.4"
+    prefix = f"product-scope/{document_id}/mineru-official-api-v4"
     assert client.received == storage.source_document
     assert client.received_file_name == "monitor.pdf"
     assert client.received_file_format is DocumentFormat.PDF
@@ -80,6 +78,8 @@ async def test_parser_streams_source_and_persists_raw_and_normalized_json() -> N
     assert artifacts.content_list_object_key == f"{prefix}/content_list.json"
     assert artifacts.document_ir_object_key == f"{prefix}/document_ir-v2.0.json"
     assert artifacts.document_ir.page_count == 1
+    assert artifacts.document_ir.parser_version == "official-api-v4"
+    assert artifacts.document_ir.parser_backend == "pipeline"
     assert set(storage.json_objects) == {
         artifacts.middle_json_object_key,
         artifacts.content_list_object_key,

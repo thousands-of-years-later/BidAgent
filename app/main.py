@@ -18,6 +18,11 @@ from app.application.classify_product_model_scope import (
     ProductModelScopeResultNotReadyError,
 )
 from app.application.ingest_bid_document import BidDocumentTypeConflictError
+from app.application.classify_bid_document_section import (
+    BidDocumentNotFoundError,
+    BidDocumentSectionAnalysisConflictError,
+    BidDocumentSectionAnalysisNotFoundError,
+)
 from app.shared.exceptions import (
     FileTooLargeError,
     InvalidDocumentError,
@@ -103,6 +108,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | ProductScopeAnalysisNotFoundError
             | ProductModelScopeAnalysisNotFoundError
             | ProductCategoryClassificationNotFoundError
+            | BidDocumentNotFoundError
+            | BidDocumentSectionAnalysisNotFoundError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -119,6 +126,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | ProductModelScopeResultNotReadyError
             | ProductCategoryClassificationConflictError
             | InvalidProductCategoryReviewError
+            | BidDocumentSectionAnalysisConflictError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -138,6 +146,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ProductScopeAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductModelScopeAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductCategoryClassificationNotFoundError, not_found_handler)
+    app.add_exception_handler(BidDocumentNotFoundError, not_found_handler)
+    app.add_exception_handler(BidDocumentSectionAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisConflictError, analysis_conflict_handler)
     app.add_exception_handler(
         ProductModelScopeAnalysisConflictError,
@@ -150,6 +160,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InvalidProductScopeReviewError, analysis_conflict_handler)
     app.add_exception_handler(ProductCategoryClassificationConflictError, analysis_conflict_handler)
     app.add_exception_handler(InvalidProductCategoryReviewError, analysis_conflict_handler)
+    app.add_exception_handler(
+        BidDocumentSectionAnalysisConflictError,
+        analysis_conflict_handler,
+    )
 
 
 app = create_app()

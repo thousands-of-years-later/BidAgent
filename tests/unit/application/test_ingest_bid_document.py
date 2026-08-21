@@ -18,6 +18,10 @@ from app.application.ingest_bid_document import (
     UploadBidDocumentHandler,
 )
 from app.domain.bid_document import BidDocument, BidDocumentType
+from app.domain.bid_document_section import (
+    BidDocumentSectionAnalysis,
+    BidDocumentSectionAnalysisStatus,
+)
 from app.domain.ori_document import DocumentFormat
 from app.shared.constants import BID_DOCUMENT_OBJECT_KEY_PREFIX, MAX_FILE_NAME_LENGTH
 from app.shared.exceptions import (
@@ -125,6 +129,30 @@ class FakeObjectStorage:
         return f"{object_key_prefix}/{file_hash[:2]}/{file_hash}{suffix}"
 
 
+class FakeBidDocumentSectionAnalysisRepository:
+    def __init__(self) -> None:
+        self.analyses: dict[UUID, BidDocumentSectionAnalysis] = {}
+
+    async def create_or_get(
+        self,
+        document_id: UUID,
+    ) -> BidDocumentSectionAnalysis:
+        existing = self.analyses.get(document_id)
+        if existing is not None:
+            return existing
+        analysis = BidDocumentSectionAnalysis(
+            id=uuid4(),
+            document_id=document_id,
+            status=BidDocumentSectionAnalysisStatus.QUEUED,
+            version=1,
+            attempt_count=0,
+            created_at=FIXED_UPLOAD_DATE,
+            updated_at=FIXED_UPLOAD_DATE,
+        )
+        self.analyses[document_id] = analysis
+        return analysis
+
+
 def _make_upload_file(
     content: bytes = VALID_PDF,
     *,
@@ -146,6 +174,7 @@ def _build_handler(
 ) -> UploadBidDocumentHandler:
     return UploadBidDocumentHandler(
         repository=repository,
+        analysis_repository=FakeBidDocumentSectionAnalysisRepository(),
         object_storage=storage,
         max_upload_size_bytes=max_upload_size_bytes,
         upload_chunk_size_bytes=UPLOAD_CHUNK_SIZE_BYTES,
@@ -179,6 +208,7 @@ async def test_upload_pdf_uses_user_selected_type_after_normalizing_file_name() 
         is BidDocumentType.DEVICE_PARAMETER_DOCUMENT
     )
     assert repository.locked_names == ["项目招标文件.pdf"]
+    assert result.section_analysis is None
     assert storage.uploads == [
         (
             BID_DOCUMENT_OBJECT_KEY_PREFIX,
@@ -208,6 +238,11 @@ async def test_upload_docx_uses_the_same_validation_contract() -> None:
 
     assert result.document.file_format is DocumentFormat.DOCX
     assert result.document.document_type is BidDocumentType.TENDER_DOCUMENT
+    assert result.section_analysis is not None
+    assert (
+        result.section_analysis.status
+        is BidDocumentSectionAnalysisStatus.QUEUED
+    )
     assert storage.uploads[0][0] == BID_DOCUMENT_OBJECT_KEY_PREFIX
 
 
@@ -220,28 +255,35 @@ async def test_same_name_versions_changed_content_and_deduplicates_retry() -> No
     first = await handler.execute(
         UploadBidDocumentCommand(
             file=_make_upload_file(),
-            document_type=BidDocumentType.DEVICE_PARAMETER_DOCUMENT,
+            document_type=BidDocumentType.TENDER_DOCUMENT,
         )
     )
     retry = await handler.execute(
         UploadBidDocumentCommand(
             file=_make_upload_file(),
-            document_type=BidDocumentType.DEVICE_PARAMETER_DOCUMENT,
+            document_type=BidDocumentType.TENDER_DOCUMENT,
         )
     )
     changed = await handler.execute(
         UploadBidDocumentCommand(
             file=_make_upload_file(VALID_PDF + b"updated"),
-            document_type=BidDocumentType.TENDER_DOCUMENT,
+            document_type=BidDocumentType.DEVICE_PARAMETER_DOCUMENT,
         )
     )
 
     assert first.document.version == 1
     assert retry.created is False
     assert retry.document == first.document
+    assert retry.section_analysis is not None
+    assert first.section_analysis is not None
+    assert retry.section_analysis.id == first.section_analysis.id
     assert changed.created is True
     assert changed.document.version == 2
-    assert changed.document.document_type is BidDocumentType.TENDER_DOCUMENT
+    assert (
+        changed.document.document_type
+        is BidDocumentType.DEVICE_PARAMETER_DOCUMENT
+    )
+    assert changed.section_analysis is None
     assert len(repository.documents) == 2
     assert len(storage.uploads) == 2
 

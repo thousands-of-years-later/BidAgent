@@ -106,6 +106,7 @@ def test_extracts_toc_heading_body_and_table_in_document_order() -> None:
         DocumentBlockType.TITLE,
     ]
     assert extraction.blocks[0].target_bookmark == BOOKMARK_NAME
+    assert extraction.blocks[0].level == 1
     assert extraction.blocks[1].source.bookmark_names == (BOOKMARK_NAME,)
     assert extraction.blocks[1].level == 1
     assert extraction.blocks[2].text == "适用型号：IM50、IM70。"

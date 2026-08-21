@@ -344,3 +344,79 @@ Product 原文或画像失效时，同一事务撤销当前 Product 类别并重
 5. 未命中相同内容时，在锁内读取同名最高版本并分配 `1` 或下一整数，把源字节流写入 `bid-documents/{hash前两位}/{sha256}.{pdf|docx}`，随后在同一数据库事务新增带用户指定非空类型的 `bid_documents` 元数据。
 6. HTTP 响应对新版本返回 201、同类型幂等重试或历史空值补填返回 200；成功响应返回完整上传元数据和“已按用户指定类型保存，等待后续解析”提示，不包含 `analysis_id`、分析状态或 Worker 任务信息。OpenAPI 将请求与响应中的 `document_type` 声明为必填的两值枚举，由 Scalar 展示，并声明类型冲突的 409 响应。
 7. Alembic `20260820_22` 创建可空类型列、两值检查约束、正版本与非负页数约束、文件名版本唯一约束和文件名哈希索引；可空性仅承载历史兼容，降级只删除该新表，不影响产品文档、产品解析任务或 MinIO 对象。
+
+# 招标文件设备参数章节识别设计
+
+## 设计方案
+
+`TENDER_DOCUMENT` 上传成功后在同一 PostgreSQL 事务中幂等创建唯一的章节识别任务；`DEVICE_PARAMETER_DOCUMENT` 不创建任务。任务状态为 `QUEUED`、`PARSING`、`SELECTING`、`COMPLETED`、`NEEDS_HUMAN_REVIEW` 或 `FAILED`，并保存文档 ID、来源一级目录、最终章节标识、失败阶段、受限错误码、尝试次数、租约 owner 与 deadline。PostgreSQL 是任务与结论的权威源，`bid_documents.page_count` 在解析成功后由 Worker 单独持久化；迁移 `20260821_23` 只创建任务表、约束和领取索引，不回填历史记录，因为实施时数据库不存在 `TENDER_DOCUMENT`。
+
+PDF 继续通过现有 MinerU 适配器解析，DOCX 继续通过现有 `python-docx + lxml` OOXML 适配器解析；两个适配器只增加可配置的解析产物前缀，产品解析的默认前缀与公开契约保持不变，招标章节任务使用独立 `bid-section` 前缀。DOCX 目录字段保留 Word TOC 的层级信息，目录提取器只消费解析产物中的 `INDEX` 条目，不使用正文标题猜测目录。它选择文档中最顶层的目录层级，执行 HTML 反转义、Unicode NFKC、空白规范化和尾部页码去除，并识别“章、部分、篇、编、卷、单元”等一级编号；无法得到唯一且可信的一级目录时进入人工复核，不把不确定性写成失败或伪造章节。
+
+DeepSeek 仅接收清洗后的一级目录文本和固定示例，不接收原始招标文件内容。结构化输出只能是 `section_identifier` 一个字段，值必须是输入目录中唯一存在的章节标识或 `UNKNOWN`；多余字段、截断 JSON、标题混入、输入外编号和重复标识均作为 LLM 契约失败。`UNKNOWN` 保存为 `NEEDS_HUMAN_REVIEW`，查询接口对其返回字符串 `UNKNOWN`；成功时只返回原始目录中的章节标识，例如“第三章”或“第七部分”，不返回章节名称。
+
+## 运行逻辑流程
+
+1. `POST /api/v1/bid-documents` 完成共享文件校验、对象存储和元数据写入后，仅当类型为 `TENDER_DOCUMENT` 时，在当前上传事务内调用任务仓储 `create_or_get`；同名同哈希幂等上传复用同一文档与同一任务，不会重复排队。响应附带 `analysis_id` 和当前 `analysis_status`，器械参数文件的两个字段为空。
+2. Worker 使用 `FOR UPDATE SKIP LOCKED` 领取最早的 `QUEUED` 任务或租约已过期的处理中任务，写入 owner、租约、尝试次数并提交短事务；轮询、租约、心跳和每批数量来自具名配置，启动校验要求心跳严格小于租约。
+3. Worker 读取对应 `bid_documents` 元数据，根据 PDF/DOCX 路由到现有 MinerU 或 OOXML 解析器。所有外部调用沿用解析器已有的显式超时和错误边界；解析失败记录 `PARSER` 阶段及受限错误码，日志不输出原始文档或模型原文。
+4. 解析成功后更新非负页数，并从 `INDEX` 产物抽取、清洗最顶层目录。空目录、无法识别标识或重复标识进入 `NEEDS_HUMAN_REVIEW`，失败阶段为 `DIRECTORY`，结果对外表现为 `UNKNOWN`，无需调用 LLM。
+5. 有唯一目录标识集合时，任务进入 `SELECTING`，适配器把目录逐行交给 DeepSeek 并要求严格 JSON。返回值先经过 Pydantic 禁止额外字段，再按输入白名单验证；只有唯一匹配时写入 `COMPLETED` 和原始章节标识，语义不确定的 `UNKNOWN` 进入人工复核，技术响应错误写入 `FAILED/LLM`。
+6. 每次状态写回均核对任务 ID、worker owner 和有效租约；旧 Worker、重复执行或租约丢失不能覆盖新任务状态。终态清除租约，任务历史不由查询或重试接口删除。
+7. `GET /api/v1/bid-documents/{document_id}/section-analysis` 返回当前状态、一级目录、结果、失败阶段和错误码；仅 `FAILED` 可通过 retry 接口重新置为 `QUEUED`，`NEEDS_HUMAN_REVIEW` 不允许借重试绕过人工判断，也不提供手工回写接口。两个接口均进入 FastAPI OpenAPI，由 Scalar 展示。
+
+# 招标文件章节识别控制台集成测试设计
+
+## 设计方案
+
+`tests/integration/test_bid_document_section_console_e2e.py` 是本地真实文件驱动的诊断测试，只用测试内 `_LocalDocumentStorage` 把用户指定路径流式提供给生产解析器，不经过 PostgreSQL 或 MinIO，也不构造伪造 `DocumentIR`。PDF 直接复用 `MinerUApiClient + MinerUDocumentParser`，通过 `MINERU_API_TOKEN` 调用官方精准解析 API v4；DOCX 直接复用 `DocxDocumentParser`，由其内部现有 `python-docx + lxml` OOXML 提取器解析且不要求 MinerU Token。两种格式随后共同使用生产 `TenderSectionCatalogExtractor` 和 `DeepSeekBidDocumentSectionSelector`，因此目录层级、页码清理、Prompt 构造、JSON 契约和章节白名单均与后台 Worker 保持一致。
+
+测试由 `RUN_INTEGRATION_TESTS=1` 显式启用，以 `TENDER_SECTION_TEST_DOCUMENT` 接收 PDF 或 DOCX 绝对路径；未设置文件路径时自动跳过，路径不存在和扩展名非法时明确失败。`TENDER_SECTION_TEST_TIMEOUT_SECONDS` 可覆盖默认 1800 秒全流程上限。控制台只打印清洗后实际传给 LLM 的“章节标识 + 标题”列表和经过严格校验的 LLM JSON 输出，不打印 API Key、文件正文或 MinerU 原始产物。测试会产生一次真实 DeepSeek 请求；PDF 还会产生一次真实 MinerU 任务，但不会写业务数据库、对象存储或分析状态。
+
+## 运行逻辑流程
+
+1. pytest 收集测试后先检查集成测试开关和 `TENDER_SECTION_TEST_DOCUMENT`；读取真实文件、校验 `.pdf/.docx` 扩展名，并流式计算 SHA-256 构造 `TENDER_DOCUMENT` 快照。
+2. 测试根据已校验的文件格式直接构造唯一对应的生产解析器：PDF 使用带官方 v4 Token、模型、语言、OCR/公式/表格开关、上传超时和有界重试配置的 `MinerUDocumentParser + MinerUApiClient`；DOCX 只构造真实 `DocxDocumentParser`，不会为满足无关 PDF 分支而伪装解析器或强制配置 Token。本地存储适配器只负责源文件下载端口，解析派生 JSON 返回稳定测试键并丢弃，不产生持久化副作用。
+3. 生产解析器完成全文解析后，正式目录提取器仅从 `INDEX` 块提取最顶层目录；没有可信一级目录时测试立即失败且不调用 LLM。
+4. 测试逐行打印一级目录，然后把同一章节对象元组交给生产 DeepSeek 选择器。选择器按正式 Prompt 调用真实 API，并执行唯一字段、输入标识白名单及 `UNKNOWN` 契约校验。
+5. 控制台输出经过验证的 `{"section_identifier":"..."}`；测试再次断言结果只能是输入中的一个章节标识或 `UNKNOWN`。全流程受显式超时保护，外部服务失败由 pytest 保留真实异常类型用于定位。
+
+# MinerU 官方精准解析 API 迁移设计
+
+## 设计方案
+
+PDF 解析统一迁移到 MinerU 官方精准解析 API v4，默认远程模型为 `pipeline`，不再启动本地 MinerU 容器、不挂载模型目录，也不保留 GPU Compose 覆盖。运行环境通过 `MINERU_API_TOKEN` 提供 Bearer 密钥；Token 使用 `SecretStr` 保存，只发送给 `mineru.net` v4 控制面，不进入签名上传、CDN 下载、日志或异常。DOCX 继续使用本地受限 OOXML 解析器，不调用 MinerU。
+
+官方 SaaS 返回的 `layout.json` 等价于项目既有 `middle.json` 输入，适配器同时兼容 `_middle.json` 命名，并要求 ZIP 中唯一存在布局 JSON 与旧版 `content_list.json`。远程响应不保证携带开源模型构建版本，因此 `DocumentIR` 明确记录 `parser_version=official-api-v4` 与实际配置的 `parser_backend=pipeline`；新产物写入 `mineru-official-api-v4` 前缀，历史 `mineru-3.4.4` 对象不迁移、不删除。
+
+## 运行逻辑流程
+
+1. PDF Worker 启动时同时校验业务 LLM 密钥与 `MINERU_API_TOKEN`，缺失时在领取任务前失败；DOCX 解析逻辑和公开 HTTP/OpenAPI 契约不变。
+2. `MinerUDocumentParser` 从 MinIO 把源 PDF 流式写入受限临时文件，再调用官方客户端。客户端向 `/file-urls/batch` 提交单文件 JSON，携带随机 `data_id`、文件名、语言、OCR/公式/表格开关和 `model_version=pipeline`。
+3. 客户端对返回的 HTTPS 签名地址执行无 `Content-Type`、无 Authorization 的裸流 PUT；创建批次 POST 不自动重试，避免响应不确定时产生重复计费任务。同一签名 PUT 和幂等 GET 仅对具名可重试状态执行有上限指数退避。
+4. 上传完成后轮询 `/extract-results/batch/{batch_id}`，按 `data_id` 唯一匹配文件并处理等待、运行、转换、完成与失败状态。任务失败只抛出受限错误，不传播远程 `err_msg`；总轮询时间受配置限制。
+5. 完成后从服务返回的 HTTPS `full_zip_url` 分块下载，下载总字节和必要 ZIP 成员解压大小均受上限约束。客户端拒绝非 ZIP、重复/缺失 JSON、非法根类型、非 HTTPS 外部地址和不匹配的批次结果。
+6. `MinerUDocumentIRNormalizer` 使用客户端提供的版本元数据，把布局、目录、标题、正文、表格、页码、bbox 与 JSON Pointer 转换成既有 `DocumentIR v2.0`。解析器继续以稳定名称保存 `middle.json`、`content_list.json` 和 `document_ir-v2.0.json`，下游证据规则无需感知 SaaS 文件名变化。
+
+# DOCX 招标目录本地兜底识别设计
+
+## 设计方案
+
+DOCX 章节识别继续优先使用现有 `DocumentIR INDEX` 目录提取流程；只有文件格式为 DOCX 且主流程没有得到任何目录候选时，才调用本地 OOXML 兜底提取器。主流程已有候选、PDF 文件以及 LLM 返回 `UNKNOWN` 都不会触发兜底。兜底适配器从同一 MinIO 对象重新下载 DOCX，在受限临时文件中读取 OOXML，不上传 MinerU，也不调用其他外部解析服务；数据库表、HTTP 契约和任务状态模型均不变。
+
+OOXML 分页证据来自 Word 的 `w:lastRenderedPageBreak`、手工分页符、段落 `pageBreakBefore`、非连续分节符和 `docProps/app.xml` 声明页数。渲染分页符天然可信；声明总页数不超过前三页时可直接确认搜索范围完整；手工分页只有在推导页数与声明页数一致时才视为可信。页数超过三页但缺少足够分页证据时拒绝猜测，返回空候选并进入人工复核。
+
+兜底只在前三个物理页中寻找独立成行、Unicode NFKC 规范化后等于“目录”的标记。找到标记后从下一条有效行开始逐行记录，并可跨越第三页继续读取；纯空白、纯标点和纯页码行跳过。每行沿用章节目录语法解析，去除点线和尾部页码，但保留“第一章、1.2”等章节标识以及标题内部数字。首条候选的比较键忽略空白和标点，保留章节标识与标题内数字；在后续正文再次出现相同比较键时停止，重复正文行不纳入目录。若任一非空目录行无法可靠解析、首条候选未在正文重现或分页证据不可信，则整份兜底结果作废，不把不完整目录发送给 LLM。
+
+兜底成功后，每个物理行作为一个目录候选，携带 DOCX 物理页和 OOXML 来源指针；DeepSeek Prompt v1.1 接收通用“目录候选”而不是限定“一级目录”。语义不确定仍保存为 `NEEDS_HUMAN_REVIEW`；本地下载、ZIP 或 OOXML 技术错误继续记录受限的 `DIRECTORY` 阶段错误，不在日志或异常中暴露原始文档内容。
+
+## 运行逻辑流程
+
+1. Worker 按既有路由在本地解析 DOCX，生成 `DocumentIR` 并持久化页数；主目录提取器首先只消费 `INDEX` 块，行为与既有方案一致。
+2. 主目录候选非空时直接进入 LLM 选择；候选为空时检查格式，只有 DOCX 才调用本地兜底，PDF 直接进入人工复核。
+3. 本地兜底从同一对象存储键重新下载源 DOCX，复核文件格式和 OOXML 必需成员，并读取文档段落、表格、分页节点与应用属性；整个过程不经过 MinerU。
+4. 分页器按文档顺序生成带物理页码和来源指针的行证据，并依照渲染分页、声明页数和手工分页的一致性确定 `pagination_reliable`；证据不足时立即返回空候选。
+5. 提取器仅检查前三个物理页是否存在独立“目录”标记。未找到标记时返回空；找到后逐行过滤空白、纯标点和纯页码，规范化页码点线并解析章节候选。
+6. 第一条有效候选建立忽略标点和空白、但保留章节标识与标题内数字的正文比较键。提取器继续跨页读取，直至正文再次出现相同键；该重复行被排除，之前每个有效物理行成为一个候选。遇到不可解析行或直到文档结尾仍未重现时，丢弃全部暂存候选。
+7. 非空兜底候选按原顺序交给 DeepSeek 严格结构化选择，并沿用输入标识白名单校验；LLM 返回合法章节标识时完成任务，返回 `UNKNOWN` 时进入人工复核，且不会再次执行兜底。
+8. 空兜底结果保存为 `NEEDS_HUMAN_REVIEW/DIRECTORY`；兜底技术异常按既有错误分类保存为 `FAILED/DIRECTORY`。重复领取和租约写回仍受原任务 owner 与 deadline 约束。

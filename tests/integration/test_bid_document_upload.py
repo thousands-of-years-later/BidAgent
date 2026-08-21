@@ -12,7 +12,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.dependencies import build_minio_object_storage
 from app.infrastructure.db.models.bid_document import BidDocumentModel
-from app.infrastructure.db.models.product_document_scope import ProductScopeAnalysisModel
+from app.infrastructure.db.models.bid_document_section import (
+    BidDocumentSectionAnalysisModel,
+)
 from app.infrastructure.db.session import get_session_factory
 from app.main import create_app
 from app.shared.config import Settings, get_settings
@@ -54,7 +56,10 @@ def test_concurrent_bid_uploads_use_selected_type_and_reject_type_conflict(
         assert {first.json()["version"], changed.json()["version"]} == {1, 2}
         assert first.json()["document_type"] == "TENDER_DOCUMENT"
         assert changed.json()["document_type"] == "TENDER_DOCUMENT"
+        assert first.json()["analysis_status"] == "QUEUED"
+        assert changed.json()["analysis_status"] == "QUEUED"
         assert retry.json()["id"] == first.json()["id"]
+        assert retry.json()["analysis_id"] == first.json()["analysis_id"]
         assert conflict.json() == {
             "detail": "同名同内容文件已存在，且指定的 document_type 与现有记录不一致。"
         }
@@ -70,7 +75,7 @@ def test_concurrent_bid_uploads_use_selected_type_and_reject_type_conflict(
                 settings.database_url,
                 tuple(item.id for item in snapshots),
             )
-        ) == 0
+        ) == 2
 
         storage = build_minio_object_storage(settings)
         object_keys = {
@@ -156,8 +161,8 @@ async def _count_analysis_rows(
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with session_factory() as session:
-            statement = select(ProductScopeAnalysisModel.id).where(
-                ProductScopeAnalysisModel.document_id.in_(document_ids)
+            statement = select(BidDocumentSectionAnalysisModel.id).where(
+                BidDocumentSectionAnalysisModel.document_id.in_(document_ids)
             )
             return len(tuple(await session.scalars(statement)))
     finally:
@@ -169,6 +174,14 @@ async def _delete_test_metadata(database_url: str, file_name: str) -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with session_factory() as session:
+            document_ids = select(BidDocumentModel.id).where(
+                BidDocumentModel.file_name == file_name
+            )
+            await session.execute(
+                delete(BidDocumentSectionAnalysisModel).where(
+                    BidDocumentSectionAnalysisModel.document_id.in_(document_ids)
+                )
+            )
             await session.execute(
                 delete(BidDocumentModel).where(BidDocumentModel.file_name == file_name)
             )
