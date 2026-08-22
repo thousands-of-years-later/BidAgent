@@ -13,6 +13,9 @@ from app.application.classify_bid_document_section import (
     RunBidDocumentSectionAnalysisHandler,
 )
 from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.business.bid_parsing.tender_section_catalog import (
+    TenderSectionCatalogExtractor,
+)
 from app.domain.bid_document import BidDocument, BidDocumentType
 from app.domain.bid_document_section import (
     BidDocumentSectionAnalysis,
@@ -68,15 +71,22 @@ def _analysis() -> BidDocumentSectionAnalysis:
     )
 
 
-def _artifacts(*, with_index: bool = True) -> ParsedDocumentArtifacts:
+def _artifacts(
+    *,
+    with_index: bool = True,
+    body_title_text: str = "招标文件正文",
+) -> ParsedDocumentArtifacts:
+    block_text = (
+        "第一章 投标邀请 1\n"
+        "第二章 投标人须知 5\n"
+        "第三章 招标内容与技术要求 12"
+        if with_index
+        else body_title_text
+    )
     block = DocumentBlock(
         id="index-1" if with_index else "title-1",
         type=DocumentBlockType.INDEX if with_index else DocumentBlockType.TITLE,
-        text=(
-            "第一章 投标邀请 1\n"
-            "第二章 投标人须知 5\n"
-            "第三章 招标内容与技术要求 12"
-        ),
+        text=block_text,
         level=1,
         source=DocumentBlockSource(
             artifact="content_list.json",
@@ -249,6 +259,22 @@ class FakeDocxDirectoryFallback:
         return self.candidates
 
 
+class FailingBodyCatalogExtractor(TenderSectionCatalogExtractor):
+    """让主目录返回空，并在正文标题兜底阶段触发指定技术异常。"""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def extract(self, document: DocumentIR) -> tuple[TenderTopLevelSection, ...]:
+        return ()
+
+    def extract_body_titles(
+        self,
+        document: DocumentIR,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        raise self.error
+
+
 @pytest.mark.asyncio
 async def test_run_parses_catalog_selects_and_persists_exact_identifier() -> None:
     documents = FakeDocumentRepository()
@@ -296,6 +322,36 @@ async def test_missing_directory_requires_human_review_without_llm() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pdf_empty_primary_catalog_uses_numbered_body_titles() -> None:
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第二章")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(),
+        analyses,
+        FakeParser(
+            _artifacts(
+                with_index=False,
+                body_title_text=(
+                    "第一章 投标邀请\n"
+                    "第二章 招标内容与技术要求"
+                ),
+            )
+        ),
+        selector,
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert result.selected_section_identifier == "第二章"
+    assert [section.identifier for section in analyses.saved_candidates] == [
+        "第一章",
+        "第二章",
+    ]
+    assert selector.calls == [analyses.saved_candidates]
+
+
+@pytest.mark.asyncio
 async def test_docx_empty_primary_catalog_uses_local_directory_fallback() -> None:
     fallback_candidates = (
         TenderTopLevelSection(
@@ -328,6 +384,40 @@ async def test_docx_empty_primary_catalog_uses_local_directory_fallback() -> Non
     assert fallback.calls == [document]
     assert analyses.saved_candidates == fallback_candidates
     assert selector.calls == [fallback_candidates]
+
+
+@pytest.mark.asyncio
+async def test_docx_empty_local_fallback_uses_numbered_body_titles() -> None:
+    document = _document(file_format=DocumentFormat.DOCX)
+    fallback = FakeDocxDirectoryFallback()
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第二章")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(document),
+        analyses,
+        FakeParser(
+            _artifacts(
+                with_index=False,
+                body_title_text=(
+                    "第一章 投标邀请\n"
+                    "第二章 采购需求与技术参数"
+                ),
+            )
+        ),
+        selector,
+        docx_directory_fallback=fallback,
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert result.selected_section_identifier == "第二章"
+    assert fallback.calls == [document]
+    assert selector.calls == [analyses.saved_candidates]
+    assert [section.title for section in analyses.saved_candidates] == [
+        "投标邀请",
+        "采购需求与技术参数",
+    ]
 
 
 @pytest.mark.asyncio
@@ -408,6 +498,26 @@ async def test_docx_empty_fallback_requires_human_review_without_llm() -> None:
     assert result.status is BidDocumentSectionAnalysisStatus.NEEDS_HUMAN_REVIEW
     assert fallback.calls == [document]
     assert selector.calls == []
+
+
+@pytest.mark.asyncio
+async def test_body_title_fallback_failure_is_sanitized_as_directory_failure() -> None:
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(),
+        FakeAnalysisRepository(),
+        FakeParser(_artifacts(with_index=False)),
+        FakeSelector(),
+        catalog_extractor=FailingBodyCatalogExtractor(
+            TimeoutError("sensitive parsed body detail")
+        ),
+    )
+
+    with pytest.raises(BidDocumentSectionExecutionError) as captured:
+        await handler.execute(ANALYSIS_ID)
+
+    assert captured.value.stage is BidDocumentSectionFailureStage.DIRECTORY
+    assert captured.value.error_code == "TimeoutError"
+    assert "sensitive" not in str(captured.value)
 
 
 @pytest.mark.asyncio

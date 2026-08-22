@@ -20,7 +20,6 @@ from app.domain.docx_pagination import DocxPageLine, DocxPaginationEvidence
 from app.shared.constants import (
     DEFAULT_DOCX_MAX_ARCHIVE_MEMBERS,
     DEFAULT_DOCX_MAX_UNCOMPRESSED_BYTES,
-    DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE,
     DOCX_REQUIRED_ARCHIVE_MEMBERS,
 )
 
@@ -167,7 +166,7 @@ class DocxOOXMLExtractor:
         self,
         stream: io.BufferedIOBase | io.BytesIO,
     ) -> DocxPaginationEvidence:
-        """提取本地分页行；只有存在可验证分页证据时才标记为可靠。"""
+        """提取带字符偏移的正文行，并独立诊断本地分页证据。"""
         source = self._read_validated_source(stream)
         with zipfile.ZipFile(io.BytesIO(source)) as archive:
             body_root = self._parse_xml(archive.read(DOCUMENT_XML_MEMBER))
@@ -182,7 +181,7 @@ class DocxOOXMLExtractor:
             namespaces=NAMESPACES,
         ) is not None
         page_number = 1
-        page_break_count = 0
+        character_offset = 0
         content_seen = False
         lines: list[DocxPageLine] = []
         for element in self._iter_body_elements(body):
@@ -192,20 +191,25 @@ class DocxOOXMLExtractor:
                 and content_seen
             ):
                 page_number += 1
-                page_break_count += 1
 
             if element.tag == f"{{{WORD_NAMESPACE}}}p":
-                paragraph_lines, page_number, paragraph_break_count = (
-                    self._paragraph_paginated_lines(element, page_number)
+                paragraph_lines, page_number, character_offset = (
+                    self._paragraph_paginated_lines(
+                        element,
+                        page_number,
+                        character_offset,
+                    )
                 )
                 lines.extend(paragraph_lines)
-                page_break_count += paragraph_break_count
             elif element.tag == f"{{{WORD_NAMESPACE}}}tbl":
-                table_lines, page_number, table_break_count = (
-                    self._table_paginated_lines(element, page_number)
+                table_lines, page_number, character_offset = (
+                    self._table_paginated_lines(
+                        element,
+                        page_number,
+                        character_offset,
+                    )
                 )
                 lines.extend(table_lines)
-                page_break_count += table_break_count
 
             if lines:
                 content_seen = True
@@ -214,13 +218,11 @@ class DocxOOXMLExtractor:
                 and self._paragraph_ends_section_page(element)
             ):
                 page_number += 1
-                page_break_count += 1
 
         pagination_reliable = self._pagination_is_reliable(
             declared_page_count=declared_page_count,
             computed_page_count=page_number,
             has_rendered_page_break=has_rendered_page_break,
-            page_break_count=page_break_count,
         )
         return DocxPaginationEvidence(
             lines=tuple(lines),
@@ -257,26 +259,39 @@ class DocxOOXMLExtractor:
         self,
         paragraph: etree._Element,
         initial_page_number: int,
+        initial_character_offset: int,
     ) -> tuple[list[DocxPageLine], int, int]:
-        """按节点顺序保留 Tab/换行，并在分页节点处切换物理页。"""
+        """按节点顺序保留 Tab/换行，并累计物理页与正文字符偏移。"""
         page_number = initial_page_number
-        page_break_count = 0
+        character_offset = initial_character_offset
         text_parts: list[str] = []
         lines: list[DocxPageLine] = []
         source_pointer = self._ooxml_path(paragraph)
         page_break_without_text = False
 
         def flush_line() -> None:
-            text = "".join(text_parts).strip()
+            nonlocal character_offset
+            raw_text = "".join(text_parts)
             text_parts.clear()
+            text = raw_text.strip()
             if text:
+                leading_character_count = len(raw_text) - len(raw_text.lstrip())
+                character_start_offset = (
+                    character_offset + leading_character_count
+                )
                 lines.append(
                     DocxPageLine(
                         physical_page_number=page_number,
                         text=text,
                         source_pointer=source_pointer,
+                        character_start_offset=character_start_offset,
+                        character_end_offset=(
+                            character_start_offset + len(text)
+                        ),
                     )
                 )
+            # 无论是否为空行，都用一个换行符保留逻辑行在全文中的位置。
+            character_offset += len(raw_text) + len(LIST_SEPARATOR)
 
         for node in paragraph.iter():
             local_name = etree.QName(node).localname
@@ -295,42 +310,54 @@ class DocxOOXMLExtractor:
                 if local_name == "br" and break_type == PAGE_BREAK_TYPE:
                     if not page_break_without_text:
                         page_number += 1
-                        page_break_count += 1
                     page_break_without_text = True
                 continue
             if local_name == "lastRenderedPageBreak":
                 flush_line()
                 if not page_break_without_text:
                     page_number += 1
-                    page_break_count += 1
                 page_break_without_text = True
 
         flush_line()
-        return lines, page_number, page_break_count
+        return lines, page_number, character_offset
 
     def _table_paginated_lines(
         self,
         table: etree._Element,
         initial_page_number: int,
+        initial_character_offset: int,
     ) -> tuple[list[DocxPageLine], int, int]:
-        """目录转为表格时以行为单位保留文字，并累计表格内分页节点。"""
+        """目录转为表格时以行为单位累计文字位置和表格内分页节点。"""
         page_number = initial_page_number
-        page_break_count = 0
+        character_offset = initial_character_offset
         lines: list[DocxPageLine] = []
         for row in table.findall("./w:tr", namespaces=NAMESPACES):
-            row_text = " ".join(
+            raw_row_text = " ".join(
                 text
                 for cell in row.findall("./w:tc", namespaces=NAMESPACES)
-                if (text := self._visible_text(cell))
-            ).strip()
+                if (text := self._raw_visible_text(cell)).strip()
+            )
+            row_text = raw_row_text.strip()
             if row_text:
+                leading_character_count = len(raw_row_text) - len(
+                    raw_row_text.lstrip()
+                )
+                character_start_offset = (
+                    character_offset + leading_character_count
+                )
                 lines.append(
                     DocxPageLine(
                         physical_page_number=page_number,
                         text=row_text,
                         source_pointer=self._ooxml_path(row),
+                        character_start_offset=character_start_offset,
+                        character_end_offset=(
+                            character_start_offset + len(row_text)
+                        ),
                     )
                 )
+            # 空表格行同样是一个逻辑行；首尾空格也必须占用全文字符额度。
+            character_offset += len(raw_row_text) + len(LIST_SEPARATOR)
             row_page_breaks = len(
                 row.findall(".//w:lastRenderedPageBreak", namespaces=NAMESPACES)
             ) + len(
@@ -341,8 +368,7 @@ class DocxOOXMLExtractor:
                 )
             )
             page_number += row_page_breaks
-            page_break_count += row_page_breaks
-        return lines, page_number, page_break_count
+        return lines, page_number, character_offset
 
     @staticmethod
     def _inside_deleted_text(element: etree._Element) -> bool:
@@ -387,20 +413,12 @@ class DocxOOXMLExtractor:
         declared_page_count: int | None,
         computed_page_count: int,
         has_rendered_page_break: bool,
-        page_break_count: int,
     ) -> bool:
-        """禁止在缺少自动分页或可核对总页数时猜测 DOCX 的前三页。"""
+        """评估 OOXML 分页节点能否与 Word 保存的总页数相互核对。"""
         if has_rendered_page_break:
-            return True
-        if (
-            declared_page_count is not None
-            and declared_page_count <= DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE
-            and computed_page_count <= DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE
-        ):
             return True
         return (
             declared_page_count is not None
-            and page_break_count > 0
             and computed_page_count == declared_page_count
         )
 
@@ -846,12 +864,16 @@ class DocxOOXMLExtractor:
         return None
 
     @staticmethod
-    def _visible_text(element: etree._Element) -> str:
+    def _raw_visible_text(element: etree._Element) -> str:
         text_nodes = element.xpath(
             ".//w:t[not(ancestor::w:del)]/text()",
             namespaces=NAMESPACES,
         )
-        return "".join(str(value) for value in text_nodes).strip()
+        return "".join(str(value) for value in text_nodes)
+
+    @staticmethod
+    def _visible_text(element: etree._Element) -> str:
+        return DocxOOXMLExtractor._raw_visible_text(element).strip()
 
     def _table_text(self, table: etree._Element) -> str:
         rows: list[str] = []

@@ -67,7 +67,7 @@ def test_extracts_lines_with_last_rendered_physical_page_numbers() -> None:
     assert evidence.lines[1].source_pointer.endswith("/w:p[3]")
 
 
-def test_document_declared_with_at_most_three_pages_needs_no_break_positions() -> None:
+def test_declared_pages_without_matching_break_positions_are_unreliable() -> None:
     document = Document()
     document.add_paragraph("目录")
     document.add_paragraph("第一章 招标公告 1")
@@ -77,7 +77,7 @@ def test_document_declared_with_at_most_three_pages_needs_no_break_positions() -
         _replace_declared_page_count(_save(document), 3)
     )
 
-    assert evidence.pagination_reliable is True
+    assert evidence.pagination_reliable is False
     assert {line.physical_page_number for line in evidence.lines} == {1}
 
 
@@ -106,6 +106,35 @@ def test_preserves_tabs_and_manual_line_breaks_as_line_boundaries() -> None:
     assert [line.text for line in evidence.lines] == [
         "第一章\t招标公告",
         "第二章 投标须知",
+    ]
+
+
+def test_tracks_visible_character_offsets_across_all_logical_lines() -> None:
+    document = Document()
+    document.add_paragraph(" 甲 ")
+    document.add_paragraph("")
+    paragraph = document.add_paragraph()
+    paragraph.add_run().add_tab()
+    paragraph.add_run("目录").add_break()
+    paragraph.add_run("第二章")
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "丙"
+    table.cell(0, 1).text = "丁"
+
+    evidence = DocxOOXMLExtractor().extract_paginated_lines(_save(document))
+
+    assert [
+        (
+            line.text,
+            line.character_start_offset,
+            line.character_end_offset,
+        )
+        for line in evidence.lines
+    ] == [
+        ("甲", 1, 2),
+        ("目录", 6, 8),
+        ("第二章", 9, 12),
+        ("丙 丁", 13, 16),
     ]
 
 

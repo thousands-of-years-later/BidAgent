@@ -68,10 +68,31 @@ class TenderSectionCatalogExtractor:
         return entry.section if entry is not None else None
 
     def extract(self, document: DocumentIR) -> tuple[TenderTopLevelSection, ...]:
+        """从解析器明确标记的目录块中提取最顶层章节。"""
+        return self._extract_block_type(document, DocumentBlockType.INDEX)
+
+    def extract_body_titles(
+        self,
+        document: DocumentIR,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        """从正文结构标题重建最后一级目录候选。
+
+        本方法只读取解析器已经判定为 ``TITLE`` 的结构块。普通正文、列表、
+        表格和目录块即使文本形似章节标题也不会进入候选，更不会被后续 LLM
+        接收。标题仍须包含可从原文分离的章节编号，禁止生成临时编号。
+        """
+        return self._extract_block_type(document, DocumentBlockType.TITLE)
+
+    def _extract_block_type(
+        self,
+        document: DocumentIR,
+        block_type: DocumentBlockType,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        """按指定结构块类型复用目录行解析、顶层筛选和去重规则。"""
         entries: list[_ParsedIndexEntry] = []
         for page in document.pages:
             for block in page.blocks:
-                if block.type is not DocumentBlockType.INDEX:
+                if block.type is not block_type:
                     continue
                 for raw_line in block.text.splitlines():
                     entry = self._parse_line(raw_line, block.id, block.level)

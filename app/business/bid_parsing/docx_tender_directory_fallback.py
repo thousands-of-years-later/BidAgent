@@ -9,7 +9,7 @@ from app.business.bid_parsing.tender_section_catalog import (
 )
 from app.domain.bid_document_section import TenderTopLevelSection
 from app.domain.docx_pagination import DocxPaginationEvidence
-from app.shared.constants import DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE
+from app.shared.constants import DOCX_DIRECTORY_MARKER_MAX_VISIBLE_CHARACTERS
 
 
 DOCX_DIRECTORY_MARKER: Final = "目录"
@@ -20,16 +20,17 @@ PAGE_LABEL_ONLY_PATTERN: Final = re.compile(
 
 
 class DocxTenderDirectoryFallbackExtractor:
-    """当前目录规则返回空时，按本地分页行捕获 DOCX 目录候选。"""
+    """当前目录规则返回空时，按本地有序正文行捕获 DOCX 目录候选。"""
 
     def extract(
         self,
         evidence: DocxPaginationEvidence,
     ) -> tuple[TenderTopLevelSection, ...]:
-        """从前三页的独立“目录”标记开始，记录到首条目录再次出现。"""
-        if not evidence.pagination_reliable:
-            return ()
+        """从前 3000 字符的独立“目录”标记开始，记录到首条目录再次出现。
 
+        DOCX 经常不保存 Word 自动分页节点，因此分页可靠性只保留为诊断
+        证据。字符窗口只限制标记位置，不限制后续目录候选的读取范围。
+        """
         marker_position = self._directory_marker_position(evidence)
         if marker_position is None:
             return ()
@@ -69,7 +70,10 @@ class DocxTenderDirectoryFallbackExtractor:
         evidence: DocxPaginationEvidence,
     ) -> int | None:
         for position, line in enumerate(evidence.lines):
-            if line.physical_page_number > DOCX_DIRECTORY_MARKER_MAX_PHYSICAL_PAGE:
+            if (
+                line.character_end_offset
+                > DOCX_DIRECTORY_MARKER_MAX_VISIBLE_CHARACTERS
+            ):
                 break
             if cls._marker_key(line.text) == DOCX_DIRECTORY_MARKER:
                 return position

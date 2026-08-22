@@ -138,3 +138,113 @@ def test_returns_unreliable_when_index_entries_have_no_separable_identifiers() -
 
     assert TenderSectionCatalogExtractor().extract(document) == ()
 
+
+def test_body_fallback_extracts_only_numbered_top_level_title_blocks() -> None:
+    document = _document(
+        _block(
+            "index-unusable",
+            DocumentBlockType.INDEX,
+            "招标公告 ........ 1",
+        ),
+        _block(
+            "body-lookalike",
+            DocumentBlockType.TEXT,
+            "第一章 正文中的普通句子",
+        ),
+        _block(
+            "document-title",
+            DocumentBlockType.TITLE,
+            "某项目招标文件",
+            level=1,
+        ),
+        _block(
+            "title-1",
+            DocumentBlockType.TITLE,
+            "第一章 投标邀请",
+            level=1,
+        ),
+        _block(
+            "title-1-1",
+            DocumentBlockType.TITLE,
+            "1.1 项目概况",
+            level=2,
+        ),
+        _block(
+            "title-2",
+            DocumentBlockType.TITLE,
+            "第二章 招标内容与技术要求",
+            level=1,
+        ),
+        _block(
+            "table-lookalike",
+            DocumentBlockType.TABLE,
+            "第三章 表格中的普通单元格",
+        ),
+    )
+
+    sections = TenderSectionCatalogExtractor().extract_body_titles(document)
+
+    assert [(section.identifier, section.title) for section in sections] == [
+        ("第一章", "投标邀请"),
+        ("第二章", "招标内容与技术要求"),
+    ]
+    assert [section.source_block_id for section in sections] == [
+        "title-1",
+        "title-2",
+    ]
+
+
+def test_body_fallback_normalizes_and_deduplicates_identifiers_in_source_order() -> None:
+    document = _document(
+        _block(
+            "title-first",
+            DocumentBlockType.TITLE,
+            "第 １ 章 &#x20;采购需求 …… 12",
+            level=1,
+        ),
+        _block(
+            "title-duplicate",
+            DocumentBlockType.TITLE,
+            "第 1 章 重复标题",
+            level=1,
+        ),
+        _block(
+            "title-second",
+            DocumentBlockType.TITLE,
+            "第 ２ 章 技术参数",
+            level=1,
+        ),
+    )
+
+    sections = TenderSectionCatalogExtractor().extract_body_titles(document)
+
+    assert [(section.identifier, section.title) for section in sections] == [
+        ("第1章", "采购需求"),
+        ("第2章", "技术参数"),
+    ]
+    assert sections[0].source_block_id == "title-first"
+
+
+def test_body_fallback_returns_empty_for_blank_invalid_or_unnumbered_titles() -> None:
+    document = _document(
+        _block("blank-title", DocumentBlockType.TITLE, "", level=1),
+        _block(
+            "unnumbered-title",
+            DocumentBlockType.TITLE,
+            "采购需求与技术参数",
+            level=1,
+        ),
+        _block(
+            "invalid-title",
+            DocumentBlockType.TITLE,
+            "章节编号不明确：招标要求",
+            level=1,
+        ),
+        _block(
+            "list-lookalike",
+            DocumentBlockType.LIST,
+            "第二章 不得作为标题候选",
+        ),
+    )
+
+    assert TenderSectionCatalogExtractor().extract_body_titles(document) == ()

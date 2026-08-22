@@ -1,10 +1,12 @@
-"""指定本地招标文件，打印真实解析后的目录候选和真实 LLM 输出。
+"""指定本地招标文件，打印目录命中步骤、真实候选和真实 LLM 输出。
 
 本测试不经过数据库和 MinIO，但解析、目录抽取和 LLM 选择全部复用生产代码：
 
 - PDF：``MinerUApiClient + MinerUDocumentParser``；
-- DOCX：``DocxDocumentParser``，其内部使用 ``python-docx + lxml``；
-- 目录：``TenderSectionCatalogExtractor``；
+- DOCX：先由 ``DocxDocumentParser`` 使用 ``python-docx + lxml`` 解析，
+  主目录为空时再调用正式 ``LocalDocxTenderDirectoryFallback``；
+- 目录：``TenderSectionCatalogExtractor``，所有目录兜底均为空时仅从
+  ``TITLE`` 结构块重建候选；
 - LLM：``DeepSeekBidDocumentSectionSelector``。
 
 用法::
@@ -15,9 +17,11 @@
         tests/integration/test_bid_document_section_console_e2e.py -s -v
 
 DOCX 使用相同命令，只需把路径改为 ``.docx``。未设置文档路径时自动跳过。
-PDF 要求官方 MinerU API 可访问且配置 ``MINERU_API_TOKEN``；两种格式都要求
-``.env`` 已配置 ``DEEPSEEK_API_KEY``。测试只把清洗后的目录候选发送给 LLM，
-不发送正文。
+PDF 要求官方 MinerU API 可访问且配置 ``MINERU_API_TOKEN``。只有提取到候选、
+确实需要调用 LLM 时才要求 ``.env`` 配置 ``DEEPSEEK_API_KEY``。控制台会明确
+打印候选来自 MinerU、python-docx、DOCX“目录”规则或正文 TITLE 查找；全部
+为空时按正式流程输出 ``UNKNOWN``，不会调用 LLM。测试只发送清洗后的目录
+候选，不发送普通正文、列表、表格。
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import hashlib
 import os
 import shutil
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
 from uuid import NAMESPACE_URL, uuid5
@@ -68,6 +73,16 @@ SUPPORTED_FILE_FORMATS = {
 }
 OUTPUT_SEPARATOR_CHARACTER = "="
 OUTPUT_SEPARATOR_WIDTH = 60
+
+
+class DirectoryDiscoveryStage(StrEnum):
+    """控制台诊断使用的目录候选实际命中步骤。"""
+
+    MINERU_PARSER = "MinerU 解析（INDEX 目录块）"
+    PYTHON_DOCX_PARSER = "python-docx 解析（INDEX 目录块）"
+    DOCX_DIRECTORY_RULE = "DOCX“目录”规则查找（前 3000 字符 fallback）"
+    BODY_TITLE_SEARCH = "正文查找（TITLE 结构标题）"
+    NOT_FOUND = "未找到（全部目录查找步骤均为空）"
 
 
 pytestmark = [
@@ -128,37 +143,69 @@ class TestBidDocumentSectionConsoleE2E:
     async def test_parse_local_tender_and_print_llm_result(self) -> None:
         document_path = _required_document_path()
         settings = get_settings()
-        if settings.deepseek_api_key is None:
-            pytest.fail(".env 未配置 DEEPSEEK_API_KEY，无法调用真实 LLM")
 
         file_format = SUPPORTED_FILE_FORMATS[document_path.suffix.lower()]
         storage = _LocalDocumentStorage(document_path)
         document = _build_bid_document(document_path, file_format)
         parser = _build_document_parser(settings, storage, file_format)
-        selector = _build_section_selector(settings)
         pipeline_timeout_seconds = _pipeline_timeout_seconds()
 
         async with asyncio.timeout(pipeline_timeout_seconds):
             # 此处直接调用生产解析器。测试不会构造或注入 DocumentIR 假数据。
             artifacts = await parser.parse(document)
-            sections = TenderSectionCatalogExtractor().extract(artifacts.document_ir)
+            catalog_extractor = TenderSectionCatalogExtractor()
+            sections = catalog_extractor.extract(artifacts.document_ir)
+            directory_discovery_stage = (
+                _parser_directory_discovery_stage(file_format)
+                if sections
+                else DirectoryDiscoveryStage.NOT_FOUND
+            )
             if not sections and file_format is DocumentFormat.DOCX:
                 # 与后台任务一致：只有现有 DOCX 目录规则返回空时，才重新
-                # 读取本地文件执行 OOXML 分页行兜底，不上传 MinerU。
+                # 读取本地文件执行 OOXML 前 3000 字符兜底，不上传 MinerU。
                 sections = await LocalDocxTenderDirectoryFallback(
                     storage=storage
                 ).extract(document)
+                if sections:
+                    directory_discovery_stage = (
+                        DirectoryDiscoveryStage.DOCX_DIRECTORY_RULE
+                    )
             if not sections:
-                raise AssertionError(
-                    "真实解析已完成，但没有提取到可发送给 LLM 的目录候选"
+                # 所有专用目录步骤均为空后，PDF 与 DOCX 才共用 TITLE 末级兜底。
+                # 提取器不会读取普通正文、列表和表格。
+                sections = catalog_extractor.extract_body_titles(
+                    artifacts.document_ir
                 )
+                if sections:
+                    directory_discovery_stage = (
+                        DirectoryDiscoveryStage.BODY_TITLE_SEARCH
+                    )
 
+            _print_separator()
+            _print("找到目录的步骤")
+            _print_separator()
+            _print(directory_discovery_stage.value)
+            _print("")
             _print_separator()
             _print("传给 LLM 的目录候选")
             _print_separator()
+            if not sections:
+                # 与正式应用用例保持一致：主目录和 DOCX 字符窗口兜底均为空时，
+                # 正文结构标题也无法重建候选，业务进入人工复核且不调用 LLM。
+                _print("（空）")
+                _print("")
+                _print_separator()
+                _print("LLM 输出")
+                _print_separator()
+                _print("未调用 LLM：目录候选为空，业务结果为 UNKNOWN")
+                return
+
             for section in sections:
                 _print(f"{section.identifier} {section.title}")
 
+            if settings.deepseek_api_key is None:
+                pytest.fail(".env 未配置 DEEPSEEK_API_KEY，无法调用真实 LLM")
+            selector = _build_section_selector(settings)
             # 生产选择器内部会用相同 sections 构造请求并执行白名单校验。
             output = await selector.select_section(sections)
 
@@ -203,6 +250,17 @@ def _build_bid_document(
         object_key=str(document_path),
         document_type=BidDocumentType.TENDER_DOCUMENT,
     )
+
+
+def _parser_directory_discovery_stage(
+    file_format: DocumentFormat,
+) -> DirectoryDiscoveryStage:
+    """把主解析器命中的目录映射为明确控制台来源，不依赖标题内容猜测。"""
+    if file_format is DocumentFormat.PDF:
+        return DirectoryDiscoveryStage.MINERU_PARSER
+    if file_format is DocumentFormat.DOCX:
+        return DirectoryDiscoveryStage.PYTHON_DOCX_PARSER
+    raise ValueError(f"不支持的招标文件格式: {file_format}")
 
 
 def _build_document_parser(

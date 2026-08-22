@@ -16,7 +16,7 @@ from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
 
 class LocalDocxTenderDirectoryFallback:
-    """重新读取 MinIO 中的 DOCX，仅在本地提取分页行和目录候选。"""
+    """重新读取 MinIO 中的 DOCX，提取带字符偏移的有序行和目录候选。"""
 
     def __init__(
         self,
@@ -49,4 +49,3 @@ class LocalDocxTenderDirectoryFallback:
                 document_stream
             )
         return self._directory_extractor.extract(evidence)
-

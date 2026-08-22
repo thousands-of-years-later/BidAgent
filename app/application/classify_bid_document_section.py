@@ -122,6 +122,18 @@ class RunBidDocumentSectionAnalysisHandler:
                     BidDocumentSectionFailureStage.DIRECTORY,
                     error,
                 ) from error
+        if not candidates:
+            # PDF 与 DOCX 共用最后一级确定性兜底。这里只读取解析器已标记的
+            # TITLE 结构块；普通正文、列表和表格不会进入 LLM 输入。
+            try:
+                candidates = self._catalog_extractor.extract_body_titles(
+                    artifacts.document_ir
+                )
+            except Exception as error:
+                raise self._execution_error(
+                    BidDocumentSectionFailureStage.DIRECTORY,
+                    error,
+                ) from error
         await self._analysis_repository.save_candidates(analysis_id, candidates)
         if not candidates:
             return await self._analysis_repository.require_human_review(analysis_id)
