@@ -28,6 +28,7 @@ from app.domain.document_ir import (
     DocumentBlockSource,
     DocumentBlockType,
     DocumentIR,
+    DocumentPaginationKind,
     DocumentPage,
 )
 from app.domain.ori_document import DocumentFormat
@@ -39,6 +40,7 @@ from app.infrastructure.llm.deepseek_bid_document_section_selector import (
 NOW = datetime(2026, 8, 21, 5, 0, tzinfo=UTC)
 DOCUMENT_ID = uuid4()
 ANALYSIS_ID = uuid4()
+KNOWN_LATE_FALSE_INDEX_IDENTIFIERS = frozenset({"2.17", "2.18"})
 
 
 def _document(
@@ -106,6 +108,120 @@ def _artifacts(
                 blocks=(block,),
             ),
         ),
+    )
+    return ParsedDocumentArtifacts(
+        document_ir=document_ir,
+        middle_json_object_key="bid-section/middle.json",
+        content_list_object_key="bid-section/content_list.json",
+        document_ir_object_key="bid-section/document_ir.json",
+    )
+
+
+def _artifacts_with_late_pdf_index_and_body_titles() -> ParsedDocumentArtifacts:
+    """构造前部正文标题和第十四页 MinerU 假目录并存的 PDF 解析产物。"""
+    title_block = DocumentBlock(
+        id="front-body-titles",
+        type=DocumentBlockType.TITLE,
+        text="第一章 投标邀请\n第二章 招标内容与技术要求",
+        level=1,
+        source=DocumentBlockSource(
+            artifact="content_list.json",
+            source_pointer="/0",
+        ),
+    )
+    false_index_block = DocumentBlock(
+        id="false-index-page-14",
+        type=DocumentBlockType.INDEX,
+        text=(
+            "2.17 存储带反应曲线的样本结果≥5,000个、错误记录≥20,000条,"
+            "样本储存≥10,000个。\n"
+            "2.18 实时显示样本检测剩余时间。"
+        ),
+        source=DocumentBlockSource(
+            artifact="middle.json",
+            source_pointer="/pdf_info/13/para_blocks/0",
+            mineru_page_idx=13,
+        ),
+    )
+    document_ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(DOCUMENT_ID),
+        parser_name="MinerU",
+        parser_version="official-api-v4",
+        parser_backend="pipeline",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=1,
+                blocks=(title_block,),
+            ),
+            DocumentPage(
+                document_order=14,
+                physical_page_number=14,
+                blocks=(false_index_block,),
+            ),
+        ),
+    )
+    return ParsedDocumentArtifacts(
+        document_ir=document_ir,
+        middle_json_object_key="bid-section/middle.json",
+        content_list_object_key="bid-section/content_list.json",
+        document_ir_object_key="bid-section/document_ir.json",
+    )
+
+
+def _artifacts_with_hierarchical_body_titles() -> ParsedDocumentArtifacts:
+    """构造按文档顺序混合允许语义编号与普通数字编号的 TITLE。"""
+    blocks = (
+        DocumentBlock(
+            id="title-1",
+            type=DocumentBlockType.TITLE,
+            text="第一章 投标邀请",
+            level=1,
+            source=DocumentBlockSource(
+                artifact="content_list.json",
+                source_pointer="/0",
+            ),
+        ),
+        DocumentBlock(
+            id="title-1-1",
+            type=DocumentBlockType.TITLE,
+            text="第一节 项目概况",
+            level=2,
+            source=DocumentBlockSource(
+                artifact="content_list.json",
+                source_pointer="/1",
+            ),
+        ),
+        DocumentBlock(
+            id="title-1-1-1",
+            type=DocumentBlockType.TITLE,
+            text="1.1.1 设备技术参数",
+            level=3,
+            source=DocumentBlockSource(
+                artifact="content_list.json",
+                source_pointer="/2",
+            ),
+        ),
+        DocumentBlock(
+            id="title-2",
+            type=DocumentBlockType.TITLE,
+            text="第二部分 合同条款",
+            level=1,
+            source=DocumentBlockSource(
+                artifact="content_list.json",
+                source_pointer="/3",
+            ),
+        ),
+    )
+    document_ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(DOCUMENT_ID),
+        parser_name="python-docx",
+        parser_version="1.0",
+        parser_backend="ooxml",
+        pagination_kind=DocumentPaginationKind.STRUCTURAL,
+        pages=(DocumentPage(document_order=1, blocks=blocks),),
     )
     return ParsedDocumentArtifacts(
         document_ir=document_ir,
@@ -275,6 +391,30 @@ class FailingBodyCatalogExtractor(TenderSectionCatalogExtractor):
         raise self.error
 
 
+class DirectoryCatalogWithForbiddenTitleFallback(TenderSectionCatalogExtractor):
+    """返回真实目录，并在错误调用 TITLE 兜底时立即暴露调用顺序缺陷。"""
+
+    def extract(
+        self,
+        document: DocumentIR,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        del document
+        return (
+            TenderTopLevelSection(
+                identifier="第一章",
+                title="招标内容与技术要求",
+                source_block_id="index-1",
+            ),
+        )
+
+    def extract_body_titles(
+        self,
+        document: DocumentIR,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        del document
+        raise AssertionError("真实目录非空时不得提取 TITLE")
+
+
 @pytest.mark.asyncio
 async def test_run_parses_catalog_selects_and_persists_exact_identifier() -> None:
     documents = FakeDocumentRepository()
@@ -352,6 +492,32 @@ async def test_pdf_empty_primary_catalog_uses_numbered_body_titles() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pdf_ignores_late_index_and_uses_numbered_body_titles() -> None:
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第二章")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(),
+        analyses,
+        FakeParser(_artifacts_with_late_pdf_index_and_body_titles()),
+        selector,
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert result.selected_section_identifier == "第二章"
+    assert [section.identifier for section in analyses.saved_candidates] == [
+        "第一章",
+        "第二章",
+    ]
+    assert all(
+        section.identifier not in KNOWN_LATE_FALSE_INDEX_IDENTIFIERS
+        for section in analyses.saved_candidates
+    )
+    assert selector.calls == [analyses.saved_candidates]
+
+
+@pytest.mark.asyncio
 async def test_docx_empty_primary_catalog_uses_local_directory_fallback() -> None:
     fallback_candidates = (
         TenderTopLevelSection(
@@ -375,6 +541,9 @@ async def test_docx_empty_primary_catalog_uses_local_directory_fallback() -> Non
         FakeParser(_artifacts(with_index=False)),
         selector,
         docx_directory_fallback=fallback,
+        catalog_extractor=FailingBodyCatalogExtractor(
+            AssertionError("DOCX 目录兜底非空时不得提取 TITLE")
+        ),
     )
 
     result = await handler.execute(ANALYSIS_ID)
@@ -418,6 +587,75 @@ async def test_docx_empty_local_fallback_uses_numbered_body_titles() -> None:
         "投标邀请",
         "采购需求与技术参数",
     ]
+
+
+@pytest.mark.asyncio
+async def test_docx_body_fallback_sends_only_allowed_semantic_titles_to_llm() -> None:
+    document = _document(file_format=DocumentFormat.DOCX)
+    fallback = FakeDocxDirectoryFallback()
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第一节")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(document),
+        analyses,
+        FakeParser(_artifacts_with_hierarchical_body_titles()),
+        selector,
+        docx_directory_fallback=fallback,
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert result.selected_section_identifier == "第一节"
+    assert fallback.calls == [document]
+    assert [section.identifier for section in analyses.saved_candidates] == [
+        "第一章",
+        "第一节",
+        "第二部分",
+    ]
+    assert selector.calls == [analyses.saved_candidates]
+
+
+@pytest.mark.asyncio
+async def test_pdf_body_fallback_sends_all_allowed_semantic_titles_to_llm() -> None:
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第二章")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(),
+        analyses,
+        FakeParser(_artifacts_with_hierarchical_body_titles()),
+        selector,
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert [section.identifier for section in analyses.saved_candidates] == [
+        "第一章",
+        "第一节",
+        "第二部分",
+    ]
+    assert selector.calls == [analyses.saved_candidates]
+
+
+@pytest.mark.asyncio
+async def test_existing_directory_never_extracts_title_candidates() -> None:
+    """文档已有真实目录时，TITLE 即使匹配也不得进入提取或 LLM 输入。"""
+    analyses = FakeAnalysisRepository()
+    selector = FakeSelector(identifier="第一章")
+    handler = RunBidDocumentSectionAnalysisHandler(
+        FakeDocumentRepository(),
+        analyses,
+        FakeParser(_artifacts_with_hierarchical_body_titles()),
+        selector,
+        catalog_extractor=DirectoryCatalogWithForbiddenTitleFallback(),
+    )
+
+    result = await handler.execute(ANALYSIS_ID)
+
+    assert result.status is BidDocumentSectionAnalysisStatus.COMPLETED
+    assert [section.identifier for section in analyses.saved_candidates] == ["第一章"]
+    assert selector.calls == [analyses.saved_candidates]
 
 
 @pytest.mark.asyncio

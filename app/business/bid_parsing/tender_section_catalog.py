@@ -7,7 +7,15 @@ from dataclasses import dataclass
 from typing import Final
 
 from app.domain.bid_document_section import TenderTopLevelSection
-from app.domain.document_ir import DocumentBlockType, DocumentIR
+from app.domain.document_ir import (
+    DocumentBlockType,
+    DocumentIR,
+    DocumentPaginationKind,
+)
+from app.shared.constants import (
+    PDF_DIRECTORY_MAX_PHYSICAL_PAGE_NUMBER,
+    PDF_DIRECTORY_MIN_PHYSICAL_PAGE_NUMBER,
+)
 
 
 WHITESPACE_PATTERN: Final = re.compile(r"\s+")
@@ -21,6 +29,17 @@ SEMANTIC_IDENTIFIER_PATTERN: Final = re.compile(
     r"^(?P<identifier>第\s*[零〇一二三四五六七八九十百千万两\d]+\s*"
     r"(?P<unit>编|篇|卷|部分|章|节))"
     r"(?:\s*[:：、.．-]?\s*)(?P<title>.+)$",
+)
+# TITLE 不是解析器确认的真实目录。只有命中用户明确允许的三个语义单位，
+# 才能在真实目录为空时复用目录候选契约交给 LLM 判断。
+TITLE_CANDIDATE_SEMANTIC_UNITS: Final = ("部分", "章", "节")
+TITLE_CANDIDATE_UNIT_PATTERN: Final = "|".join(
+    re.escape(unit) for unit in TITLE_CANDIDATE_SEMANTIC_UNITS
+)
+TITLE_CANDIDATE_IDENTIFIER_PATTERN: Final = re.compile(
+    rf"(?P<identifier>第\s*[零〇一二三四五六七八九十百千万两\d]+\s*"
+    rf"(?P<unit>{TITLE_CANDIDATE_UNIT_PATTERN}))"
+    rf"(?:\s*[:：、.．-]?\s*)(?P<title>.+)$",
 )
 ARABIC_IDENTIFIER_PATTERN: Final = re.compile(
     r"^(?P<identifier>\d+(?:[.．]\d+)*)"
@@ -54,7 +73,7 @@ class _ParsedIndexEntry:
 
 
 class TenderSectionCatalogExtractor:
-    """只依据目录证据，保守提取可分离标识的最顶层章节。"""
+    """从可信目录或正文标题中提取带可分离原文标识的章节候选。"""
 
     @classmethod
     def parse_candidate_line(
@@ -68,29 +87,80 @@ class TenderSectionCatalogExtractor:
         return entry.section if entry is not None else None
 
     def extract(self, document: DocumentIR) -> tuple[TenderTopLevelSection, ...]:
-        """从解析器明确标记的目录块中提取最顶层章节。"""
-        return self._extract_block_type(document, DocumentBlockType.INDEX)
+        """从解析器明确标记的可信目录块中提取最顶层章节。
+
+        ``PHYSICAL`` 分页在当前统一契约中只用于 PDF。PDF 的 INDEX 仅信任
+        文件开头三个物理页；页码缺失或位于后续正文的 INDEX 不进入目录。
+        DOCX 使用 ``STRUCTURAL`` 分页，因此保留其现有完整结构目录行为。
+        """
+        maximum_physical_page_number = (
+            PDF_DIRECTORY_MAX_PHYSICAL_PAGE_NUMBER
+            if document.pagination_kind is DocumentPaginationKind.PHYSICAL
+            else None
+        )
+        return self._extract_block_type(
+            document,
+            DocumentBlockType.INDEX,
+            maximum_physical_page_number=maximum_physical_page_number,
+        )
 
     def extract_body_titles(
         self,
         document: DocumentIR,
     ) -> tuple[TenderTopLevelSection, ...]:
-        """从正文结构标题重建最后一级目录候选。
+        """从解析器 TITLE 中提取仅供 LLM 判断的末级候选。
 
         本方法只读取解析器已经判定为 ``TITLE`` 的结构块。普通正文、列表、
-        表格和目录块即使文本形似章节标题也不会进入候选，更不会被后续 LLM
-        接收。标题仍须包含可从原文分离的章节编号，禁止生成临时编号。
+        表格和目录块即使文本形似章节标题也不会进入候选。TITLE 本身不是
+        真实目录，因此不执行目录顶层筛选；只保留文本中包含“第 x 章”、
+        “第 x 部分”或“第 x 节”且能分离非空标题名称的条目，并按原文顺序
+        复用目录候选结构交给 LLM，禁止生成临时编号。
         """
-        return self._extract_block_type(document, DocumentBlockType.TITLE)
+        entries: list[_ParsedIndexEntry] = []
+        for page in document.pages:
+            for block in page.blocks:
+                if block.type is not DocumentBlockType.TITLE:
+                    continue
+                for raw_line in block.text.splitlines():
+                    entry = self._parse_title_candidate_line(
+                        raw_line,
+                        block.id,
+                        block.level,
+                    )
+                    if entry is not None:
+                        entries.append(entry)
+        return self._deduplicate(entries)
+
+    def extract_all_body_titles(
+        self,
+        document: DocumentIR,
+    ) -> tuple[TenderTopLevelSection, ...]:
+        """兼容既有调用，按统一 TITLE 业务规则返回全部允许候选。
+
+        PDF 与 DOCX 的 TITLE 都不是实际目录，现已使用同一过滤规则。保留
+        本方法只为避免已有内部调用在迁移期间发生契约中断。
+        """
+        return self.extract_body_titles(document)
 
     def _extract_block_type(
         self,
         document: DocumentIR,
         block_type: DocumentBlockType,
+        *,
+        maximum_physical_page_number: int | None = None,
     ) -> tuple[TenderTopLevelSection, ...]:
-        """按指定结构块类型复用目录行解析、顶层筛选和去重规则。"""
+        """按块类型和页范围复用真实目录解析及确定性去重规则。"""
         entries: list[_ParsedIndexEntry] = []
         for page in document.pages:
+            if maximum_physical_page_number is not None and (
+                page.physical_page_number is None
+                or page.physical_page_number
+                < PDF_DIRECTORY_MIN_PHYSICAL_PAGE_NUMBER
+                or page.physical_page_number > maximum_physical_page_number
+            ):
+                # PDF 目录页范围属于业务可信度边界。保留 DocumentIR 原始块，
+                # 只阻止不可信 INDEX 进入目录候选和下游 LLM。
+                continue
             for block in page.blocks:
                 if block.type is not block_type:
                     continue
@@ -152,6 +222,34 @@ class TenderSectionCatalogExtractor:
                     numeric_depth=1,
                 )
         return None
+
+    @classmethod
+    def _parse_title_candidate_line(
+        cls,
+        raw_line: str,
+        source_block_id: str,
+        explicit_level: int | None,
+    ) -> _ParsedIndexEntry | None:
+        """解析 TITLE 专用候选，不复用真实目录允许的宽泛编号语法。"""
+        normalized = unicodedata.normalize("NFKC", html.unescape(raw_line)).strip()
+        if not normalized:
+            return None
+        without_page = PAGE_SUFFIX_PATTERN.sub("", normalized).strip()
+        if not without_page:
+            return None
+
+        # 用户要求的是“包含”，因此不限定标识必须位于 TITLE 开头；前置的
+        # “附件”等说明不作为章节名称发送，章节名称从命中标识之后提取。
+        match = TITLE_CANDIDATE_IDENTIFIER_PATTERN.search(without_page)
+        if match is None:
+            return None
+        return cls._entry_from_match(
+            match,
+            source_block_id,
+            explicit_level,
+            semantic_rank=SEMANTIC_UNIT_RANK[match.group("unit")],
+            numeric_depth=1,
+        )
 
     @staticmethod
     def _entry_from_match(

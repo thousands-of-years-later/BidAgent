@@ -1,12 +1,12 @@
-"""指定本地招标文件，打印目录命中步骤、真实候选和真实 LLM 输出。
+"""指定本地招标文件，打印候选命中步骤、真实候选和真实 LLM 输出。
 
 本测试不经过数据库和 MinIO，但解析、目录抽取和 LLM 选择全部复用生产代码：
 
 - PDF：``MinerUApiClient + MinerUDocumentParser``；
 - DOCX：先由 ``DocxDocumentParser`` 使用 ``python-docx + lxml`` 解析，
   主目录为空时再调用正式 ``LocalDocxTenderDirectoryFallback``；
-- 目录：``TenderSectionCatalogExtractor``，所有目录兜底均为空时仅从
-  ``TITLE`` 结构块重建候选；
+- 目录：``TenderSectionCatalogExtractor``，PDF 只信任前三个物理页的
+  ``INDEX``；所有目录步骤均为空时仅从 ``TITLE`` 结构块重建候选；
 - LLM：``DeepSeekBidDocumentSectionSelector``。
 
 用法::
@@ -76,9 +76,9 @@ OUTPUT_SEPARATOR_WIDTH = 60
 
 
 class DirectoryDiscoveryStage(StrEnum):
-    """控制台诊断使用的目录候选实际命中步骤。"""
+    """控制台诊断使用的真实目录或 TITLE 候选实际命中步骤。"""
 
-    MINERU_PARSER = "MinerU 解析（INDEX 目录块）"
+    MINERU_PARSER = "MinerU 解析（PDF 前3物理页 INDEX 目录块）"
     PYTHON_DOCX_PARSER = "python-docx 解析（INDEX 目录块）"
     DOCX_DIRECTORY_RULE = "DOCX“目录”规则查找（前 3000 字符 fallback）"
     BODY_TITLE_SEARCH = "正文查找（TITLE 结构标题）"
@@ -171,8 +171,9 @@ class TestBidDocumentSectionConsoleE2E:
                         DirectoryDiscoveryStage.DOCX_DIRECTORY_RULE
                     )
             if not sections:
-                # 所有专用目录步骤均为空后，PDF 与 DOCX 才共用 TITLE 末级兜底。
-                # 提取器不会读取普通正文、列表和表格。
+                # 只有真实目录步骤全部为空后才进入 TITLE 末级兜底。TITLE
+                # 不是实际目录；PDF/DOCX 都只发送包含“第 x 章/部分/节”的
+                # 匹配项，不读取普通正文、列表和表格。
                 sections = catalog_extractor.extract_body_titles(
                     artifacts.document_ir
                 )
@@ -182,12 +183,12 @@ class TestBidDocumentSectionConsoleE2E:
                     )
 
             _print_separator()
-            _print("找到目录的步骤")
+            _print("找到候选的步骤")
             _print_separator()
             _print(directory_discovery_stage.value)
             _print("")
             _print_separator()
-            _print("传给 LLM 的目录候选")
+            _print("传给 LLM 的候选（使用目录候选格式）")
             _print_separator()
             if not sections:
                 # 与正式应用用例保持一致：主目录和 DOCX 字符窗口兜底均为空时，

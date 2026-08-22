@@ -1,9 +1,10 @@
-"""使用项目现有 MinerU 链路解析指定 PDF，并把顶层目录打印到控制台。
+"""使用项目现有 MinerU 链路解析指定 PDF，并打印前三页可信目录。
 
 本测试直接复用生产代码中的 ``MinerUApiClient``、
-``MinerUDocumentIRNormalizer`` 和 ``TenderSectionCatalogExtractor``，但不访问
-PostgreSQL、MinIO 或 DeepSeek，也不保存 MinerU 原始解析产物。执行测试会把
-本地 PDF 上传到官方 MinerU，并创建一次真实的远程解析任务。
+``MinerUDocumentIRNormalizer`` 和 ``TenderSectionCatalogExtractor``，验证 PDF
+只有物理页 1–3 的 INDEX 能进入目录；后续正文中的 INDEX 误分类必须被忽略。
+测试不访问 PostgreSQL、MinIO 或 DeepSeek，也不保存 MinerU 原始解析产物。
+执行测试会把本地 PDF 上传到官方 MinerU，并创建一次真实的远程解析任务。
 
 用法::
 
@@ -27,11 +28,16 @@ import pytest
 from app.business.bid_parsing.tender_section_catalog import (
     TenderSectionCatalogExtractor,
 )
+from app.domain.document_ir import DocumentBlockType
 from app.infrastructure.parsing.mineru_client import MinerUApiClient
 from app.infrastructure.parsing.mineru_document_ir_normalizer import (
     MinerUDocumentIRNormalizer,
 )
 from app.shared.config import Settings, get_settings
+from app.shared.constants import (
+    PDF_DIRECTORY_MAX_PHYSICAL_PAGE_NUMBER,
+    PDF_DIRECTORY_MIN_PHYSICAL_PAGE_NUMBER,
+)
 
 
 RUN_INTEGRATION_TESTS_ENVIRONMENT_VARIABLE = "RUN_INTEGRATION_TESTS"
@@ -43,6 +49,7 @@ TEST_DOCUMENT_ID = "mineru-tender-directory-console-test"
 PDF_FILE_SUFFIX = ".pdf"
 OUTPUT_SEPARATOR_CHARACTER = "="
 OUTPUT_SEPARATOR_WIDTH = 60
+KNOWN_LATE_FALSE_INDEX_IDENTIFIERS = frozenset({"2.17", "2.18"})
 
 
 pytestmark = [
@@ -59,7 +66,7 @@ class TestMinerUTenderDirectoryConsole:
 
     @pytest.mark.asyncio
     async def test_parse_pdf_and_print_directory(self) -> None:
-        """验证 PDF 可被 MinerU 解析，且 INDEX 块能形成非空顶层目录。"""
+        """验证 PDF 可解析，且可信目录不会包含正文后部 INDEX 误分类。"""
         document_path = _required_pdf_path()
         settings = get_settings()
         if settings.mineru_api_token is None:
@@ -79,13 +86,32 @@ class TestMinerUTenderDirectoryConsole:
             parser_backend=result.parser_backend,
         )
         directory = TenderSectionCatalogExtractor().extract(document_ir)
+        trusted_index_block_ids = {
+            block.id
+            for page in document_ir.pages
+            if page.physical_page_number is not None
+            and PDF_DIRECTORY_MIN_PHYSICAL_PAGE_NUMBER
+            <= page.physical_page_number
+            <= PDF_DIRECTORY_MAX_PHYSICAL_PAGE_NUMBER
+            for block in page.blocks
+            if block.type is DocumentBlockType.INDEX
+        }
+        ignored_late_index_count = sum(
+            1
+            for page in document_ir.pages
+            if page.physical_page_number is not None
+            and page.physical_page_number > PDF_DIRECTORY_MAX_PHYSICAL_PAGE_NUMBER
+            for block in page.blocks
+            if block.type is DocumentBlockType.INDEX
+        )
 
         _print_separator()
         _print("MinerU 解析结果")
         _print_separator()
         _print(f"文档：{document_path.name}")
         _print(f"物理页数：{document_ir.page_count}")
-        _print(f"顶层目录数量：{len(directory)}")
+        _print(f"前三页可信顶层目录数量：{len(directory)}")
+        _print(f"已忽略的后续 INDEX 块数量：{ignored_late_index_count}")
         _print("")
         _print_separator()
         _print("解析后的顶层目录")
@@ -94,10 +120,15 @@ class TestMinerUTenderDirectoryConsole:
             for section in directory:
                 _print(f"{section.identifier} {section.title}")
         else:
-            _print("（MinerU 未生成可提取的 INDEX 顶层目录）")
+            _print("（PDF 前3物理页未生成可提取的 INDEX 顶层目录）")
 
         assert document_ir.page_count > 0
-        assert directory, "MinerU 解析成功，但未提取到 INDEX 顶层目录"
+        assert all(
+            section.source_block_id in trusted_index_block_ids for section in directory
+        )
+        assert KNOWN_LATE_FALSE_INDEX_IDENTIFIERS.isdisjoint(
+            section.identifier for section in directory
+        )
 
 
 def _required_pdf_path() -> Path:

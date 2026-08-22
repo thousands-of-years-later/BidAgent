@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 
 
 class TenderTopLevelSection(BaseModel):
-    """供 LLM 选择的目录候选；DOCX 本地兜底允许逐行候选。"""
+    """供 LLM 选择的编号章节候选；TITLE 兜底项不代表真实目录层级。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
