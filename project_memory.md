@@ -471,3 +471,104 @@ OOXML 行证据按正文顺序记录推算页码、来源指针以及零基、�
 4. `MinerUDocumentParser` 把源 PDF 流式写入受限临时文件并调用官方 MinerU；返回的内容列表与布局 JSON 经 `MinerUDocumentIRNormalizer` 转为物理分页的 `DocumentIR v2.0`，临时文件在解析调用结束时自动释放，派生 JSON 不落盘。
 5. `_located_titles` 依次遍历 `DocumentIR.pages` 和每页 `blocks`，保留每个 `TITLE` 块及所在物理页；重复文本仍各自输出，标题级别和完整文本直接来自标准化结果，不执行二次标题识别。
 6. 控制台先打印文档名、98 个物理页和 171 个标题总数，再按文档顺序输出每条标题的页码、级别和文本；最后断言物理页数为正、标题集合非空、每条标题文本非空且类型仍为 `TITLE`。真实验收命令为 `$env:RUN_INTEGRATION_TESTS="1"`、`$env:PYTHONIOENCODING="utf-8"` 后执行 `.\.venv\Scripts\python.exe -m pytest tests/integration/test_mineru_title_console.py -s -v --no-cov`。
+
+# 招标文件医疗设备信息库设计
+
+## 设计方案
+
+设备信息库只为 `TENDER_DOCUMENT` 建立，复用已经持久化的设备参数章节结论和 `DocumentIR`，不重新调用 MinerU。现有 `bid_device_library_extractions`、`bid_tender_devices`、`bid_tender_device_facts` 以及 `TEXT_SEGMENTS / TABLE_FALLBACK` 公开契约保持不变；本次不新增迁移。设备原文名称、原子事实、冲突状态和来源引用继续由 PostgreSQL 权威保存，名称规范化只用于同文档归并，不覆盖展示原文。
+
+章节正文定位继续优先复用可信 `TITLE` 和 DOCX bookmark。对于物理分页 PDF，只有当 `TITLE` 无法定位时，才允许 `content_list.json` 中来源指针严格符合 `/<块序号>/table_caption/<序号>`、块类型仍为 `TEXT`、且整行首尾锚定为完整“第 N 章/节等 + 非空标题”的 MinerU `table_caption` 参与边界匹配。起点必须与选中章节标识逐字规范化相等且全篇唯一；终点可以是下一同语义单位的可信 `TITLE` 或同样严格的唯一 `table_caption`，终点块本身不进入设备证据区间。同一章节标识出现于多个可信边界块时保留 `SECTION_BOUNDARY_UNRESOLVED`，不得按首次出现猜测。普通 PDF 文本、“详见第四章”一类包含式引用、错误 artifact/source pointer、结构分页文档和非完整标题均不能冒充边界。
+
+解析采用严格互斥的三级优先级。第一层对普通非表格行提取所有包含字面量“附表”的文本，不再把“标的”当作该层关键词；PDF 的 MinerU `table_caption` 会在对应 TABLE 前规范化为独立 TEXT，使独立表题与 DOCX 正文遵循同一规则。MinerU 还可能把几十个附表合并成一个超大 HTML TABLE，因此表格内部额外只接受去空白后以“附表”开头的逻辑行作为附表标题，并按原始单元格顺序无分隔拼接断裂名称；“技术要求详见附表一”等引用行不会被误当成标题或分段边界。所有候选按文档顺序交给设备名识别，只要任一行识别到设备名就锁定附表表格路径，不再运行标题/粗体或全表兜底。
+
+普通正文或 PDF `table_caption` 的单设备行绑定其下方第一张表，并只取表首到首个内嵌附表标题之前的逻辑行；内嵌附表行则取该行之后到下一个以“附表”开头的逻辑行之前作为独立参数子表，原始 `cell_id`、逻辑行列与来源引用均保持不变。无后续表记录 `ANNEX_TABLE_MISSING`，多个外部候选绑定同一完整表时整组记录 `ANNEX_TABLE_SHARED` 且不猜测归属；同一物理大表内边界不同的附表切片使用不同绑定 ID，不构成共享冲突。单行多设备只记录人工复核，其他唯一绑定仍可形成部分结果。附表事实使用原文设备名作为控制字段，参数子表转换为 Markdown 后分批提取，数据库路径沿用 `TABLE_FALLBACK`。
+
+第二层只在不存在附表行或全部附表行均为业务 UNKNOWN 时执行。DOCX 候选由 `TITLE` 与可唯一映射的有效整行粗体组成；PDF 因 `DocumentIR` 没有可靠字体证据而只使用 `TITLE`，不引入 PDF 字体启发式依赖。TITLE 设备区间从设备名行开始，结束于下一设备名或下一个同级/更高级 TITLE；粗体设备行继承此前最近父 TITLE 的层级并使用相同边界。设备名起始行保留为证据，使同一行的真实参数可以被提取，但与目标设备名完全相同的单独陈述会被过滤。区间内表格必须先解析为 Markdown，非法表格进入人工复核。只要本层识别出任一设备名就不再运行全表兜底，数据库路径为 `TEXT_SEGMENTS`。
+
+第三层只在前两层均无设备名时遍历章节全部表格。DOCX OOXML 提取阶段先把 `w:gridSpan` 横向合并和 `w:vMerge` 纵向合并展开为重复逻辑值，结合 `gridBefore/gridAfter` 补齐边缘空位，并用显式首尾管道保留首列或末列空单元格；因此后续管道表解析不会把真实三列表误判为不等宽网格。HTML 或管道表再还原为矩形逻辑网格，colspan/rowspan 展开后的逻辑单元格继续指向原始行列来源；Markdown 序列化会转义反斜杠、竖线和换行。表头 LLM 只接收第一逻辑行的 `control + table_markdown`，不发送 `evidence_cells`，并且只返回 `CONTAINS_PARAMETERS / DOES_NOT_CONTAIN / UNKNOWN` 三态 verdict，不承担证据字段定位。明确包含参数后，应用把第二逻辑行的全部非空单元格交给交叉引用 LLM；明确不包含参数或 `HAS_REFERENCE` 的表跳过，任一 `UNKNOWN`、不足两行、第二行全空或非法网格进入人工复核，绝不把未知折叠为成功或失败。
+
+确认包含参数且不跳转的表先独立识别设备原文名、来源单元格和零基逻辑行号，不再同时提取事实。设备名必须逐字存在于引用单元格，行号必须与引用单元格一致。应用在所有分批结果合并后执行全表约束：任意连续三条逻辑数据行最多一个设备名；相邻设备行距离小于三行时整表记录 `TABLE_DEVICE_THREE_ROW_CONFLICT`。设备标记缺失记录 `TABLE_DEVICE_NAME_UNKNOWN`，重叠分批对同一行给出不同设备则记录 `TABLE_DEVICE_ROW_CONFLICT`。
+
+通过设备名校验的表从每个设备名行切到下一设备名行之前，并为每段重复原表头；首设备名前的数据行按已确认规则直接忽略，不自动归属且不产生复核项。事实分批始终保留表头，兜底切片还在每一批重复目标设备名行。除只做三态判断的表头操作外，交叉引用、表格设备名和表格事实用户消息继续包含 `control`、真实 `table_markdown` 和扁平 `evidence_cells` 白名单；Markdown只表达结构，设备名和事实的 source ID 必须引用白名单单元格。表头字段因此只在 Markdown 中出现一次，不再为无需来源输出的判定重复占用 Prompt。
+
+PDF 表格识别服务可能把视觉上的三列表误还原成十余列：一部分是 `colspan/rowspan` 展开值，一部分是相邻单元格中仅空白位置不同的同一长文本。所有表格 LLM 调用前统一生成只读展示网格：相同原始 `origin_cell_id` 的展开副本只保留首个；相邻且去空白后逐字相同的长文本只保留首个，短值即使相同也保留，且禁止模糊相似去重。该投影视图不修改底层来源网格、逻辑行号或保留单元格 ID；Markdown 和 `evidence_cells` 必须从同一投影视图产生，投影后不等宽的行在 Markdown 右侧补空格形成矩形，证据列仍映射回原始来源。由此减少重复 Prompt 和重复事实，同时保持来源白名单、表头证据列、切片边界及数据库来源引用可审计。
+
+DeepSeek 端口拆为六类非思考 JSON Output：候选行设备识别、文本区间事实、表头参数判定、第二行交叉引用、表格设备名识别、指定设备表格事实。审计版本键为 `identify_lines / text_facts / table_header / cross_reference / table_device_names / table_facts`；候选行和文本事实为 `2.0`，表头纯 verdict 契约和完整第二逻辑行交叉引用为 `2.2`，表格设备名为 `2.1`，指定设备表格事实为 `2.3`。`table_facts` 的控制字段明确声明目标设备与当前切片的归属已由程序确定；附表绑定表内设备名单元格为空时，模型仍须从其他证据单元格提取事实，不得反向要求证据单元格重复设备名。带编号参数必须机械复制完整连续原文，不得删除条目前导编号、空格或标点，无法逐字复制时不输出。每种操作显式规定根对象、空结果和全部允许枚举；`KEY_VALUE` 只用于明确字段和值关系，普通描述保持逐字 `STATEMENT`。代码拒绝根数组、额外字段、漏项、越界 ID、改写设备名、错误行号、非连续原文和截断输出。只有传输错误及 429/5xx 使用显式超时和有界指数退避，响应契约错误不重试；日志、数据库和 API 不保存完整 Prompt、模型原始响应或敏感正文。
+
+同名设备的多个可信区间或表格切片按首次出现顺序归并；任一区间没有有效事实时整台设备不发布，其他完整设备仍能随 `NEEDS_HUMAN_REVIEW` 部分发布。指定设备表格事实的单批响应若违反 JSON、来源白名单或连续原文契约，记录不含正文的 `FACT_SOURCE_CONTRACT_REJECTED`，不重试该批，继续后续批次和其他设备；该不完整设备整体不发布，已完成设备仍按原事务原子入库。相同属性的不同原值全部保留并标记 `CONFLICT`，不覆盖证据。表格和文本分批都按完整序列化消息字符数计算，不截断候选行、逻辑行或单元格；单个不可分项目超限作为受限技术失败。
+
+仓储继续通过 `FOR UPDATE SKIP LOCKED`、随机 owner、租约、心跳和每次领取递增 generation 保证排他处理。最终短事务重新核对任务、owner 与 generation，删除旧设备子树并原子插入新结果。由于设备和事实 ORM 未建立 relationship，同一事务显式先 flush 全部父设备，再插入事实，避免数据库先执行子表外键；任一步失败仍整体回滚。迟到 Worker 不能覆盖新代次，数据库不可用时不伪造失败状态。
+
+## 运行逻辑流程
+
+1. 招标文件新上传、同内容幂等上传或历史空类型补填完成后，在文件名 advisory lock 所在事务中先幂等创建章节任务，再以文档 ID 幂等创建 `WAITING_FOR_SECTION` 设备库任务；`DEVICE_PARAMETER_DOCUMENT` 的章节与设备库字段均为空。上传响应增加可空 `device_library_analysis_id` 和 `device_library_status`，不改变既有章节字段语义。
+2. 设备库 Worker 按文档 ID 关联章节任务，只领取对应章节为 `COMPLETED` 的等待任务或租约过期任务；领取事务写入 owner、deadline、attempt，并递增 generation 后立即提交。心跳使用独立短事务按任务、owner 和 generation 续租。
+3. 应用读取章节的 `document_ir_object_key`，通过受限流式对象读取器校验最大字节数、JSON 和 `DocumentIR` Pydantic 契约。章节正文起点优先使用正文 `TITLE` 或 DOCX bookmark；物理分页 PDF 在这些来源缺失时，才以 `content_list.json` 的可信来源指针校验首尾锚定的完整 `table_caption` 标题，并要求选中标识全篇唯一。终点按同一语义单位或编号体系和深度确定，可来自可信 `TITLE`，也可来自同样严格且唯一的 PDF `table_caption`；重复边界、包含式引用或来源不可信时直接以 `SECTION_BOUNDARY_UNRESOLVED` 进入人工复核，无下一边界才取到文末。
+4. DOCX 从 MinIO 读取源 OOXML 并映射有效粗体；PDF 直接跳过粗体，但仍完整执行附表、标题和表格兜底三级方案。DOCX 表格文本在生成 DocumentIR 时展开横向、纵向合并单元格并保留边缘空单元格；PDF 规范化阶段把 `table_caption` 作为 TABLE 前的普通文本证据保留。应用提取普通附表行以及 PDF 表格内以“附表”开头的逻辑标题行并调用候选设备识别：任一命中即进入附表表格路径；外部表题绑定首张后续表，内嵌表题按下一个附表标题截取参数子表，绑定冲突、缺表和单行多设备形成复核码。唯一绑定切片先生成去除确定性视觉副本的 LLM 展示网格，再由同一网格产生 Markdown 和证据白名单，最后按已确定目标设备提取事实；即使表内设备名列为空，也从切片的其他白名单单元格提取参数。
+5. 附表全部 UNKNOWN 时才提取 TITLE/粗体候选。每个设备标记到下一设备或同级/更高级 TITLE 之间形成独立区间，起始行包含在证据中，区间表格先转 Markdown；单行多设备只作为边界，完整单设备区间分批提取文本事实。
+6. 标题/粗体仍无设备时才运行全表兜底。每张表先对原始来源网格建立只读展示投影；第一逻辑行只以 Markdown 发送给表头 LLM 并取得三态 verdict，不发送或接收证据字段。明确包含参数后，把完整第二逻辑行的非空单元格用于跳转判定，再依次执行 Markdown 设备名识别、全表三行窗口校验、按设备行切表和指定设备事实提取；UNKNOWN 与结构异常进入人工复核，明确不包含或跳转的表跳过。
+7. 六类 LLM 调用均在数据库事务外执行。所有表格调用由同一展示网格同时生成 Markdown 和证据白名单，适配器再根据原始来源网格验证每个名称、行号、键、值、原句和 source ID；分批只发生在完整候选行或完整表格逻辑行边界，兜底事实批次重复表头及设备名行。表格事实的单批契约拒绝不重试，编排器标记当前设备不完整后继续其余批次和设备；网络或基础设施错误仍按原技术失败边界传播。
+8. 编排器合并同名设备、过滤无事实或不完整设备、标记同键异值冲突，并为可发布设备和事实生成连续序号。没有复核问题时生成 `COMPLETED`；存在复核问题时生成 `NEEDS_HUMAN_REVIEW` 并保留其他完整设备，`partial` 由实际已发布设备自动反映。
+9. 仓储短事务重新核对 owner 与 generation，删除旧结果，先插入并 flush 父设备，再插入事实并更新任务终态；提交后 API 继续按原分页和 OpenAPI 契约查询设备、事实、来源和复核状态，只有 `FAILED` 允许重试。
+
+# 招标文件解析到设备事实入库控制台端到端测试设计
+
+## 设计方案
+
+`tests/integration/test_bid_document_parsing_persistence_e2e.py` 提供 `TestBidDocumentParsingPersistenceE2E`，由 `BID_DOCUMENT_E2E_TEST_DOCUMENT` 接收用户指定的 PDF 或 DOCX 绝对路径，在一个 pytest 用例内执行“源文件上传与任务入库、招标章节解析、章节 DeepSeek 选择、设备信息提取、设备与原子事实入库”的完整纵向链路。测试直接组装生产 `UploadBidDocumentHandler`、`RunBidDocumentSectionAnalysisHandler` 和 `RunBidDeviceLibraryExtractionHandler`，使用真实 PostgreSQL、MinIO、PDF MinerU、DOCX OOXML 与 DeepSeek 适配器，不构造假的 `DocumentIR`、章节候选、设备或事实。测试不经过 HTTP 层，不改变 FastAPI、OpenAPI、数据库迁移或生产端口契约。
+
+每次运行生成随机 `run_id`、唯一上传文件名和只属于本次运行的 MinIO 桶；源文件字节保持不变，唯一文件名只用于避免复用历史终态分析。任何上传或对象存储副作用前，测试读取 `alembic_version` 并通过 PostgreSQL `to_regclass` 核对完整链路所需的五张表；缺表时输出当前版本、要求版本 `20260824_25`、缺失表清单和 `alembic upgrade head` 命令，不把迁移缺失包装成章节仓储失败，也不由测试自动修改数据库结构。测试仍使用配置中的 PostgreSQL，但章节与设备库任务不调用会领取任意最早记录的 `claim_next`，而是在短事务中以精确任务 UUID、初始状态和空租约为条件模拟生产领取字段更新，因此不会修改共享库中的其他排队任务。章节任务记录 owner、deadline、attempt 和 version；设备库任务同时进入 `EXTRACTING` 并递增 generation，后续最终发布仍由生产仓储按 owner 与 generation 执行迟到写保护。运行期间要求停止两个招标 Worker；若任务已被抢占，定向领取条件不成立并明确失败。
+
+控制台跟踪器只包装生产解析器、受限设备编排观察端口和 LLM 端口。解析跟踪输出实际解析器、文件格式、页数以及三个派生对象键；章节跟踪输出清洗后的候选和生产适配器完成严格 JSON、Pydantic 与候选白名单校验后的章节结果；设备编排观察器只输出正文起止页、`TITLE/TABLE_CAPTION` 边界来源、附表候选数、TITLE/粗体候选数、最终互斥分支、数据库路径和章节内表格数。因此候选数为零或章节边界失败时也能看见实际执行阶段，同时不会把正文、表格或 Prompt 写入阶段日志。设备库 LLM 跟踪按批次输出候选行设备识别、文本区间事实、表头参数判定、第二行交叉引用、表格设备名识别和指定设备表格事实六类已校验结构化结果。默认不输出完整 Prompt；只有本地运行者确认招标正文允许展示并显式设置 `BID_DOCUMENT_E2E_PRINT_LLM_INPUT=1` 时，章节跟踪器才使用生产提示词构造器输出实际 system/user message，设备诊断适配器则在生产 `_request` 接收到最终字符串后原样输出同一组 message content，从而避免测试重组提示词产生漂移。该诊断不输出 API Key、Authorization、请求头、DeepSeek 原始响应信封或思考内容。测试使用生产设备 LLM 的诊断子类，成功路径完全复用生产 `_parse`；生产解析返回结构契约错误时，从同一响应中区分响应信封、`message.content` JSON 语法和 Pydantic 字段错误，输出最多 20000 个字符的模型 `message.content`，并以 `include_input=false` 打印不含原文输入值的校验位置和错误类型。响应通过结构校验但区间或表格事实随后未通过生产来源忠实度校验时，诊断子类只缓存并输出本次调用的受限 `message.content` 和受限错误类型，不输出引用来源全文，也不会把上一次响应误认为本次结果。Windows 控制台若无法编码 PDF 原文中的上标或生僻字符，只在诊断输出层把不支持字符转为反斜杠转义，不改变内存事实或数据库原文，避免打印副作用中断流水线。设备应用把未受限处理的 JSON 契约、来源校验和内部编排异常统一包装为 `LLM_EXTRACTION_FAILED` 时，测试还记录最后开始的 LLM 操作及批次，并只展开包装异常的直接原因类型和最多 500 个规范化字符；不递归展开可能携带原文输入的深层异常。最终验收从全新数据库会话分页回读章节、设备和事实，核对文档页数、DocumentIR 键、设备事实计数、事实状态和来源定位，证明结果已经提交而不是仅停留在内存。
+
+测试默认总超时为 1800 秒，可由 `BID_DOCUMENT_E2E_TIMEOUT_SECONDS` 覆盖；MinerU 和 DeepSeek 内部继续使用生产配置的单次超时及有界重试。章节 `UNKNOWN` 或空候选保留 `NEEDS_HUMAN_REVIEW`，控制台完成持久化验收后明确终止设备阶段，不伪造成功或技术失败。设备库的 `COMPLETED` 与 `NEEDS_HUMAN_REVIEW` 都是已执行完并入库的语义终态；技术异常按生产 Worker 契约写入受限失败阶段和错误码后使测试失败。无论成功、业务未知、技术失败还是总超时，`finally` 都严格按本次 document UUID 逆依赖删除设备库、章节和文档记录，再删除随机 MinIO 桶；不会按文件名模糊匹配，也不会删除配置中的业务桶。
+
+## 运行逻辑流程
+
+1. pytest 只有在 `RUN_INTEGRATION_TESTS=1` 时启用测试；测试读取 `BID_DOCUMENT_E2E_TEST_DOCUMENT`，未配置时安全跳过，路径不存在、不是普通文件或扩展名不是 `.pdf/.docx` 时在任何外部调用前失败。PDF 额外要求 `MINERU_API_TOKEN`，两种格式都要求 `DEEPSEEK_API_KEY`。
+2. 测试生成随机运行标识、合法的唯一 MinIO 桶名和不超过文件名上限的唯一测试文件名，并复制当前 `Settings` 只替换测试桶。随后以只读查询取得数据库当前 Alembic 版本并核对 `bid_documents`、章节任务、设备库任务、设备和事实五张表；缺少任一表立即给出迁移命令并停止。检查通过后才打印源路径、测试文件名、运行标识和桶名，不展开任何密钥。
+3. 生产上传用例流式校验指定文件的大小、扩展名、媒体类型、PDF 签名或 DOCX 必需成员并计算 SHA-256，把原始字节写入随机桶，再在文件名 advisory lock 事务中新增 `TENDER_DOCUMENT`、唯一章节任务和等待章节完成的设备库任务。测试要求 `created=true` 并打印三个 ID、初始状态和源对象键。
+4. 测试按章节任务精确 UUID 更新租约、owner、attempt 和 version，然后调用生产章节应用用例。PDF 使用带官方配置的 `MinerUDocumentParser + MinerUApiClient`，DOCX 使用 `DocxDocumentParser`，派生 JSON 均写入随机桶的 `bid-section` 前缀；状态观察器在独立短会话中输出实际状态迁移。
+5. 章节用例持久化解析产物和页数，按生产顺序执行主目录、DOCX 前 3000 字符目录规则和正文 TITLE 末级兜底。候选非空时跟踪选择器委托真实 DeepSeek，打印候选及已通过唯一字段、候选白名单和 `UNKNOWN` 契约校验的 JSON 输出；解析或 LLM 技术异常按阶段保存受限错误码。
+6. 章节结束后测试从新会话回读文档与章节，要求 `document_ir_object_key` 非空且两个页数字段一致，并输出候选、选中编号、模型和 Prompt 版本。只有 `COMPLETED` 且存在唯一章节时继续；`NEEDS_HUMAN_REVIEW` 保持真实结论并使完整设备入库验收失败。
+7. 测试按设备库任务 UUID、`WAITING_FOR_SECTION` 和空租约定向进入 `EXTRACTING`，写入测试 owner、deadline、attempt，并递增 generation 与 version。回读得到真实 generation 后构造生产 artifact reader、格式路由字体提取器和设备库应用用例。
+8. 设备库用例从随机桶读取已持久化 DocumentIR，定位选中章节正文；严格 PDF caption 命中时控制台先打印起止页和边界来源，再依次打印附表、TITLE/粗体候选数量以及最终互斥分支和章节内表格数，边界歧义则只打印受限复核阶段。DOCX 再读取源 OOXML 计算粗体证据，PDF 跳过字体判断。每次真实 DeepSeek 操作由控制台跟踪器打印用途、批次编号、输入数量摘要和经过来源连续片段校验的结构化输出；显式设置 `BID_DOCUMENT_E2E_PRINT_LLM_INPUT=1` 时还在请求前输出实际 system/user message content，未设置时不展示完整正文，任何模式均不打印请求头和鉴权信息。
+9. 生产仓储按 owner 与 generation 原子发布完整设备及事实，语义问题进入可发布部分结果的 `NEEDS_HUMAN_REVIEW`。测试以仓储公开分页方法回读全部设备和事实，核对总数与摘要计数，输出提取路径、partial、复核代码、设备原文名称、事实文本、`CONFIRMED/CONFLICT` 和精确来源引用。
+10. 流程退出时，测试先按唯一 document UUID 删除会级联清理设备与事实的设备库任务，再删除章节任务和文档元数据；随后枚举并删除随机桶中的对象和桶本身。真实运行命令为 `$env:RUN_INTEGRATION_TESTS="1"`、`$env:BID_DOCUMENT_E2E_TEST_DOCUMENT="D:\\docs\\招标文件.pdf"`，需要查看完整 LLM 输入且文档允许本地展示时再设置 `$env:BID_DOCUMENT_E2E_PRINT_LLM_INPUT="1"`，随后执行 `.\\.venv\\Scripts\\python.exe -m pytest tests/integration/test_bid_document_parsing_persistence_e2e.py -s -v`。
+
+# 表格参数判定提示词格式修复
+
+## 设计方案
+
+`HEADER_SYSTEM_PROMPT` 使用标准 Python 双引号字符串和显式换行符表达多行判定规则，保留“包含参数、明确不包含、证据不足”三态判定语义，并继续复用 `HEADER_OUTPUT_CONTRACT` 与 `JSON_ONLY_SUFFIX` 约束输出。此次修复不修改用户消息构造、LLM 端口、HTTP/OpenAPI、数据库或部署契约，也不新增依赖。
+
+## 运行逻辑流程
+
+1. Python 导入 `app.agents.bid_device_library_prompts` 时，相邻字符串字面量先拼接成格式合法、带换行规则列表的 `HEADER_SYSTEM_PROMPT`。
+2. DeepSeek 表格参数判定调用继续把该系统提示词与 `build_header_prompt` 生成的用户消息组合发送，并只接受 `CONTAINS_PARAMETERS`、`DOES_NOT_CONTAIN` 或 `UNKNOWN` 三态根对象结果。
+
+# 招标参数表关键词单元格与 PDF 视觉兜底设计
+
+## 设计方案
+
+本次变更只替换设备库 `TABLE_FALLBACK` 的设备名定位阶段，附表绑定、正文标题和 DOCX 粗体路径保持原有优先级及事实来源契约。PDF 表格先按物理页组合：只允许相邻页的上一页最后一张表与下一页第一张表连接，二者之间非空 `TITLE/TEXT/LIST/EQUATION/OTHER` 立即断组，页码、目录索引和图片不阻断；同页表、跳页表及 DOCX OOXML 表不合并。组合网格重新编号全局逻辑行，后页表头与首表头经 NFKC 和空白折叠后完全一致时只删除重复展示表头，所有单元格仍保留原 `cell_id`、原块、局部行列、页码和数据库来源引用。单片段可以只有一行，结构完整性统一在组表后按组合表至少两行判断。
+
+表组通过现有参数表三态判定和第二逻辑行交叉引用判定后，程序对去重后的原始视觉格执行 NFKC、忽略空白的“设备名称”包含匹配。存在关键词格时，文本模型只能接收这些格的 `cell_id` 与完整 `text`；适配器要求每个输入格恰好返回一次，设备名逐字存在于本格。任一格只含标签、返回空数组、多个名称或不在数据行时，整组舍弃关键词结果并转视觉；完全没有关键词时不再发送整表 Markdown 查找设备名。连续设备行按确定性规则只保留连续段最后一行，间隔至少一个完整逻辑行的设备同时保留；同一来源行出现不同名称时记录 `TABLE_DEVICE_ROW_CONFLICT`。
+
+PDF 视觉端口只负责返回图片中逐字可见的设备名、原表块 ID 和一基于原解析网格的零基局部数据行号，不提取任何参数事实。PDFium 只渲染表组涉及页面，并按 MinerU 0–1000 归一化 bbox 加受限边距裁剪为内存 PNG；缺失或越界 bbox、页码错误、损坏 PDF 和单图超过 10 MiB 均拒绝。OpenAI Chat Completions 兼容适配器把每个完整表格片段作为一张 `data:image/png;base64` 图片，单次最多四张，超过时按片段分批；控制文本只列块 ID、物理页和局部行数。请求使用独立 `VISION_BASE_URL/VISION_API_KEY/VISION_MODEL`，显式 60 秒超时、最多两次重试、0.5 秒指数退避和 2048 输出 Token；只重试传输错误与 429/5xx，非法 JSON、字段、块白名单和行号越界不重试。图片、Base64、鉴权值、完整 Prompt 和原始响应均不持久化或写日志。
+
+视觉名称无法逐字回匹配 MinerU OCR 单元格时，设备来源保存为物理页、原表块和局部行的行级 `TenderSourceReference`；关键词名称保存精确单元格来源。无论名称来自哪条路径，参数事实仍由现有文本模型从组合网格切片的 Markdown 和单元格白名单提取，并必须通过键、值、陈述及 `source_id` 的逐字来源校验。视觉空结果是业务未知并记录 `TABLE_VISION_DEVICE_UNKNOWN`；DOCX 缺少可用关键词名称时不调用视觉或旧整表设备名模型，记录 `DOCX_TABLE_VISION_UNAVAILABLE`。视觉网络、响应契约、位置或渲染异常统一包装为 `FAILED/VISION`，不把业务未知伪装为技术失败。
+
+数据库继续只使用 `bid_device_library_extractions`、`bid_tender_devices` 和 `bid_tender_device_facts`。迁移 `20260824_25` 为提取任务增加可空 `vision_model_name VARCHAR(128)` 并允许失败阶段 `VISION`；语义终态在同一 owner/generation 保护事务中保存实际调用的视觉模型名，未调用时为 `NULL`。retry 显式删除旧设备子树并清空文本/视觉模型审计值、Prompt、复核和失败字段，再递增 generation；历史终态不自动重算。降级把既有 `VISION` 失败兼容映射为旧版 `LLM` 后再恢复旧约束。Worker 在领取任务前同时校验文本密钥和完整视觉连接三元组，并注入独立视觉端口；最终设备与事实仍按“删旧子树、先设备、flush、后事实”原子发布，迟到 Worker 不能覆盖新代次。
+
+## 运行逻辑流程
+
+1. Worker 读取已完成章节的 `DocumentIR`；PDF 跳过粗体源文件读取，DOCX 仍按原流程提取 OOXML 字体。附表和标题/粗体候选均无设备时才进入 `TABLE_FALLBACK`。
+2. 编排器先解析章节内全部有效表格片段，再按物理页、页内首尾位置和中间可见文字规则生成 `TenderTableGroup`。每个组建立组合网格、全局逻辑行及原块局部行到全局行的可逆映射；组合后不足两行才记录网格复核。
+3. 每个表组先调用现有表头三态判定；明确包含参数后，把组合表第二逻辑行全部非空格交给交叉引用判定。`UNKNOWN` 进入人工复核，明确不含参数或要求跳转的组直接跳过。
+4. 程序匹配组合网格中包含“设备名称”的去重原格。命中时只调用关键词格文本接口，并检查逐格完整返回、唯一名称和原格逐字存在；全部合法则直接形成精确单元格设备标记，全程不打开 PDF、不调用视觉。
+5. 无关键词或任一关键词格不确定时，DOCX 记录视觉不可用复核并继续其他表组；PDF 第一次需要视觉时才按需打开源对象，此后同次任务复用并回卷同一受限流。视觉适配器在工作线程中渲染当前组、按完整图片分批请求并验证返回块与局部行白名单；空数组形成业务复核，其他异常形成受限 `VISION` 技术失败。
+6. 视觉位置映射回组合全局行，并生成不要求 OCR 文本匹配的行级设备来源。同一行冲突整组复核；其余设备按行排序，连续行段只保留最后一行，再以保留行切分组合表。首设备名前的数据不归属任何设备，每个切片重复组合表头和目标设备行。
+7. 现有表格事实模型按完整逻辑行分批接收切片 Markdown 与原单元格证据白名单；每条事实必须引用实际包含原文键、值或陈述的单元格。事实契约拒绝使当前设备不完整但不阻断其他设备或表组；同键异值全部保存并标记冲突。
+8. 编排器按首次出现顺序合并同名完整设备。无复核码时生成 `COMPLETED`；视觉空结果、DOCX 不可用、行冲突或事实不完整时生成可包含其他完整设备的 `NEEDS_HUMAN_REVIEW`。仓储在一个短事务中核对 owner/generation、删除旧设备、依次写设备和事实，并原子保存文本模型、实际视觉模型及 Prompt 版本。

@@ -179,3 +179,36 @@ def test_normalize_accepts_office_backend_pages_for_docx() -> None:
     assert document.parser_backend == "office"
     assert document.page_count == 1
     assert document.pages[0].blocks[0].type is DocumentBlockType.TITLE
+
+
+def test_normalize_preserves_pdf_table_caption_before_the_table() -> None:
+    """PDF 的附表标题通常位于 table_caption，必须先于表格进入阅读顺序。"""
+    document = MinerUDocumentIRNormalizer().normalize(
+        document_id="pdf-1",
+        content_list=[
+            {
+                "type": "table",
+                "table_caption": ["附表一：全自动化学发光免疫分析仪"],
+                "table_body": (
+                    "<table><tr><th>参数性质</th><th>序号</th>"
+                    "<th>具体技术参数</th></tr><tr><td></td><td>1</td>"
+                    "<td>检测速度≥500测试/小时</td></tr></table>"
+                ),
+                "page_idx": 0,
+            }
+        ],
+        middle_json={
+            "_backend": "pipeline",
+            "_version_name": "3.4.4",
+            "pdf_info": [{"page_idx": 0, "para_blocks": []}],
+        },
+        parser_version="official-api-v4",
+        parser_backend="pipeline",
+    )
+
+    caption, table = document.pages[0].blocks
+    assert caption.type is DocumentBlockType.TEXT
+    assert caption.text == "附表一：全自动化学发光免疫分析仪"
+    assert caption.source.source_pointer == "/0/table_caption/0"
+    assert table.type is DocumentBlockType.TABLE
+    assert table.source.source_pointer == "/0"

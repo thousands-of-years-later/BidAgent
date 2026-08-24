@@ -53,6 +53,10 @@ STATIC_HEADING_NUMBER_PATTERN: Final = re.compile(
 )
 LIST_SEPARATOR: Final = "\n"
 TABLE_CELL_SEPARATOR: Final = " | "
+TABLE_ROW_BORDER: Final = "|"
+DEFAULT_TABLE_GRID_SPAN: Final = 1
+EMPTY_TABLE_GRID_EDGE: Final = 0
+VERTICAL_MERGE_RESTART: Final = "restart"
 OOXML_OUTLINE_LEVEL_OFFSET: Final = 1
 MAX_HEADING_LEVEL: Final = 9
 MAX_FALLBACK_HEADING_CHARACTERS: Final = 60
@@ -876,15 +880,93 @@ class DocxOOXMLExtractor:
         return DocxOOXMLExtractor._raw_visible_text(element).strip()
 
     def _table_text(self, table: etree._Element) -> str:
+        """把 OOXML 合并单元格展开为无歧义、矩形友好的管道表文本。
+
+        `w:gridSpan` 表示一个物理单元格占用多个逻辑列，`w:vMerge` 的续接单元格
+        通常没有可见文字。若直接拼接物理 `w:tc`，表头三列、备注行两枚物理单元格
+        会变成不等宽表格。这里在仍掌握 OOXML 结构时展开逻辑值；显式外框用于区分
+        Markdown 边框和真实的空首/尾单元格。
+        """
         rows: list[str] = []
+        active_vertical_merges: dict[int, str] = {}
         for row in table.findall("./w:tr", namespaces=NAMESPACES):
-            cells = [
-                self._visible_text(cell)
-                for cell in row.findall("./w:tc", namespaces=NAMESPACES)
-            ]
+            cells = self._logical_table_row(row, active_vertical_merges)
             if any(cells):
-                rows.append(TABLE_CELL_SEPARATOR.join(cells))
+                rows.append(
+                    f"{TABLE_ROW_BORDER} "
+                    f"{TABLE_CELL_SEPARATOR.join(cells)} "
+                    f"{TABLE_ROW_BORDER}"
+                )
         return LIST_SEPARATOR.join(rows)
+
+    def _logical_table_row(
+        self,
+        row: etree._Element,
+        active_vertical_merges: dict[int, str],
+    ) -> tuple[str, ...]:
+        """按 OOXML 网格列展开一行，并维护仅对相邻后续行有效的纵向合并。"""
+        leading_empty_cells = self._table_grid_edge_width(row, "gridBefore")
+        trailing_empty_cells = self._table_grid_edge_width(row, "gridAfter")
+        logical_cells: list[str] = [""] * leading_empty_cells
+        column_index = leading_empty_cells
+        active_before_row = set(active_vertical_merges)
+        covered_columns: set[int] = set()
+
+        for cell in row.findall("./w:tc", namespaces=NAMESPACES):
+            grid_span = self._table_cell_grid_span(cell)
+            covered = tuple(
+                range(column_index, column_index + grid_span)
+            )
+            covered_columns.update(covered)
+            text = self._visible_text(cell)
+            vertical_merge = cell.find("./w:tcPr/w:vMerge", namespaces=NAMESPACES)
+
+            if vertical_merge is None:
+                # 普通单元格明确终止此前占用相同逻辑列的纵向合并。
+                logical_cells.extend(text for _ in covered)
+                for covered_column in covered:
+                    active_vertical_merges.pop(covered_column, None)
+            else:
+                merge_value = vertical_merge.get(f"{{{WORD_NAMESPACE}}}val")
+                if merge_value == VERTICAL_MERGE_RESTART:
+                    logical_cells.extend(text for _ in covered)
+                    for covered_column in covered:
+                        active_vertical_merges[covered_column] = text
+                else:
+                    # 缺少 val 与显式 continue 都是续接；每个逻辑列从紧邻的起始
+                    # 单元格继承原文。缺失起始证据时保留当前原文或空值，不猜内容。
+                    logical_cells.extend(
+                        active_vertical_merges.get(covered_column, text)
+                        for covered_column in covered
+                    )
+            column_index += grid_span
+
+        logical_cells.extend("" for _ in range(trailing_empty_cells))
+        # 纵向合并必须逐行连续。上一行存在但本行没有对应逻辑单元格时立即终止，
+        # 防止继承值越过不相关行泄漏到后续表格内容。
+        for stale_column in active_before_row - covered_columns:
+            active_vertical_merges.pop(stale_column, None)
+        return tuple(logical_cells)
+
+    @staticmethod
+    def _table_cell_grid_span(cell: etree._Element) -> int:
+        grid_span = cell.find("./w:tcPr/w:gridSpan", namespaces=NAMESPACES)
+        if grid_span is None:
+            return DEFAULT_TABLE_GRID_SPAN
+        value = grid_span.get(f"{{{WORD_NAMESPACE}}}val")
+        if value is None or not value.isdigit():
+            return DEFAULT_TABLE_GRID_SPAN
+        return max(int(value), DEFAULT_TABLE_GRID_SPAN)
+
+    @staticmethod
+    def _table_grid_edge_width(row: etree._Element, property_name: str) -> int:
+        edge = row.find(f"./w:trPr/w:{property_name}", namespaces=NAMESPACES)
+        if edge is None:
+            return EMPTY_TABLE_GRID_EDGE
+        value = edge.get(f"{{{WORD_NAMESPACE}}}val")
+        if value is None or not value.isdigit():
+            return EMPTY_TABLE_GRID_EDGE
+        return max(int(value), EMPTY_TABLE_GRID_EDGE)
 
     @staticmethod
     def _ooxml_path(element: etree._Element) -> str:

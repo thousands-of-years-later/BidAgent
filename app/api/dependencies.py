@@ -20,6 +20,11 @@ from app.application.classify_bid_document_section import (
     GetBidDocumentSectionAnalysisHandler,
     RetryBidDocumentSectionAnalysisHandler,
 )
+from app.application.extract_bid_device_library import (
+    GetBidDeviceFactsHandler,
+    GetBidDeviceLibraryHandler,
+    RetryBidDeviceLibraryHandler,
+)
 from app.application.classify_product_category import (
     GetProductCategoryClassificationHandler,
     GetProductCategoryClassificationHistoryHandler,
@@ -34,6 +39,9 @@ from app.infrastructure.db.repositories.bid_document_repository import (
 )
 from app.infrastructure.db.repositories.bid_document_section_repository import (
     SqlAlchemyBidDocumentSectionAnalysisRepository,
+)
+from app.infrastructure.db.repositories.bid_device_library_repository import (
+    SqlAlchemyBidDeviceLibraryRepository,
 )
 from app.infrastructure.db.repositories.product_scope_analysis_repository import (
     SqlAlchemyProductScopeAnalysisRepository,
@@ -73,10 +81,29 @@ def get_upload_bid_document_handler(
     return UploadBidDocumentHandler(
         repository=SqlAlchemyBidDocumentRepository(session),
         analysis_repository=SqlAlchemyBidDocumentSectionAnalysisRepository(session),
+        device_library_repository=SqlAlchemyBidDeviceLibraryRepository(session),
         object_storage=build_minio_object_storage(settings),
         max_upload_size_bytes=settings.bid_document_max_upload_size_bytes,
         upload_chunk_size_bytes=settings.bid_document_upload_chunk_size_bytes,
     )
+
+
+def get_bid_device_library_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceLibraryHandler:
+    return GetBidDeviceLibraryHandler(SqlAlchemyBidDeviceLibraryRepository(session))
+
+
+def get_bid_device_facts_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceFactsHandler:
+    return GetBidDeviceFactsHandler(SqlAlchemyBidDeviceLibraryRepository(session))
+
+
+def get_bid_device_library_retry_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> RetryBidDeviceLibraryHandler:
+    return RetryBidDeviceLibraryHandler(SqlAlchemyBidDeviceLibraryRepository(session))
 
 
 def get_bid_document_section_analysis_query_handler(

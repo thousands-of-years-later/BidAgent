@@ -13,6 +13,11 @@ from app.infrastructure.db.models.bid_document import BidDocumentModel
 from app.infrastructure.db.models.bid_document_section import (
     BidDocumentSectionAnalysisModel,
 )
+from app.infrastructure.db.models.bid_device_library import (
+    BidDeviceLibraryExtractionModel,
+    TenderDeviceFactModel,
+    TenderDeviceModel,
+)
 from app.infrastructure.db.models.category_profile import (
     ProductCategoryBoundaryModel,
     ProductCategoryFeatureModel,

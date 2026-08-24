@@ -3,17 +3,24 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import (
     get_bid_document_section_analysis_query_handler,
     get_bid_document_section_analysis_retry_handler,
+    get_bid_device_facts_query_handler,
+    get_bid_device_library_query_handler,
+    get_bid_device_library_retry_handler,
     get_upload_bid_document_handler,
 )
 from app.api.schemas.bid_document import (
     BidDocumentSectionAnalysisResponse,
     BidDocumentUploadResponse,
+    BidDeviceLibraryResponse,
+    BidDeviceLibraryRetryResponse,
+    TenderDeviceFactPageResponse,
+    TenderDeviceFactResponse,
 )
 from app.application.classify_bid_document_section import (
     GetBidDocumentSectionAnalysisHandler,
@@ -22,6 +29,15 @@ from app.application.classify_bid_document_section import (
 from app.application.ingest_bid_document import (
     UploadBidDocumentCommand,
     UploadBidDocumentHandler,
+)
+from app.application.extract_bid_device_library import (
+    GetBidDeviceFactsHandler,
+    GetBidDeviceLibraryHandler,
+    RetryBidDeviceLibraryHandler,
+)
+from app.shared.constants import (
+    DEFAULT_BID_DEVICE_API_PAGE_SIZE,
+    MAX_BID_DEVICE_API_PAGE_SIZE,
 )
 from app.domain.bid_document import BidDocumentType
 
@@ -90,6 +106,7 @@ async def upload_bid_document(
             else BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE
         ),
         result.section_analysis,
+        result.device_library_analysis,
     )
     return JSONResponse(
         status_code=response_status,
@@ -128,3 +145,80 @@ async def retry_bid_document_section_analysis(
 ) -> BidDocumentSectionAnalysisResponse:
     analysis = await handler.execute(document_id)
     return BidDocumentSectionAnalysisResponse.from_domain(analysis)
+
+
+@router.get(
+    "/{document_id}/device-library",
+    response_model=BidDeviceLibraryResponse,
+    summary="Get tender medical device library",
+)
+async def get_bid_device_library(
+    document_id: UUID,
+    handler: Annotated[
+        GetBidDeviceLibraryHandler,
+        Depends(get_bid_device_library_query_handler),
+    ],
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=MAX_BID_DEVICE_API_PAGE_SIZE),
+    ] = DEFAULT_BID_DEVICE_API_PAGE_SIZE,
+) -> BidDeviceLibraryResponse:
+    extraction, total, devices = await handler.execute(document_id, offset, limit)
+    return BidDeviceLibraryResponse.from_domain(
+        extraction,
+        total,
+        devices,
+        offset,
+        limit,
+    )
+
+
+@router.get(
+    "/{document_id}/device-library/devices/{device_id}/facts",
+    response_model=TenderDeviceFactPageResponse,
+    summary="Get source-faithful medical device facts",
+)
+async def get_bid_device_facts(
+    document_id: UUID,
+    device_id: UUID,
+    handler: Annotated[
+        GetBidDeviceFactsHandler,
+        Depends(get_bid_device_facts_query_handler),
+    ],
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=MAX_BID_DEVICE_API_PAGE_SIZE),
+    ] = DEFAULT_BID_DEVICE_API_PAGE_SIZE,
+) -> TenderDeviceFactPageResponse:
+    total, facts = await handler.execute(document_id, device_id, offset, limit)
+    return TenderDeviceFactPageResponse(
+        document_id=document_id,
+        device_id=device_id,
+        total=total,
+        offset=offset,
+        limit=limit,
+        items=tuple(TenderDeviceFactResponse.from_domain(item) for item in facts),
+    )
+
+
+@router.post(
+    "/{document_id}/device-library/retry",
+    response_model=BidDeviceLibraryRetryResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry a failed tender medical device library extraction",
+)
+async def retry_bid_device_library(
+    document_id: UUID,
+    handler: Annotated[
+        RetryBidDeviceLibraryHandler,
+        Depends(get_bid_device_library_retry_handler),
+    ],
+) -> BidDeviceLibraryRetryResponse:
+    extraction = await handler.execute(document_id)
+    return BidDeviceLibraryRetryResponse(
+        analysis_id=extraction.id,
+        document_id=extraction.document_id,
+        status=extraction.status,
+    )

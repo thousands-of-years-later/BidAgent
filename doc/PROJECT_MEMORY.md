@@ -1,18 +1,5 @@
 # BidAgent 项目记忆
-
-更新时间：2026-08-07
-
 本文档是当前仓库已经实现并达成一致的长期设计基线。后续修改业务规则、公共契约、数据库结构、对象键或异步流程时，必须同步更新本文档。本文档只把代码和迁移中已经存在的能力标记为“已实现”；未来设想必须明确标记为“未实现”。
-
-## 1. 当前实现边界
-
-当前仓库已经形成三个相互衔接的纵向能力：
-
-1. 产品 PDF/DOCX 上传、版本管理和单产品/多型号范围判定。
-2. 对最终结论为 MULTIPLE 的文档执行逐块型号适用范围鉴别，生成不可变派生 JSON。
-3. 人工维护产品类别画像、语义特征、易混淆边界和 Elasticsearch 向量元数据。
-
-当前没有在本仓库内完成招标文件解析、最终产品匹配报告或类别画像管理 HTTP 接口。此类能力后续实现时仍须遵守本文档中的 UNKNOWN、证据链、事务一致性和 OpenAPI 约束。
 
 ## 2. 核心业务原则
 
@@ -25,23 +12,7 @@
 7. 所有结论必须保留来源块、分析步骤或对象键，保证能够回溯到原始文档。
 8. 日志、错误码和数据库失败记录不得包含密钥、Prompt、上游原始响应或敏感文档正文。
 
-## 3. 架构与依赖方向
-
-### 3.1 分层职责
-
-- app/api：FastAPI HTTP 契约、状态码和流式响应，不执行耗时解析。
-- app/application：用例编排和事务边界，只依赖领域模型与端口。
-- app/domain：状态、值对象、不可变结果契约和确定性校验。
-- app/business：文档证据选择、标题作用域、型号匹配和派生转换规则。
-- app/infrastructure/db：PostgreSQL 模型、仓储、跳锁领取和租约。
-- app/infrastructure/parsing：PDF MinerU 与 DOCX OOXML 解析适配。
-- app/infrastructure/llm：DeepSeek JSON Output、超时、有限退避和业务校验。
-- app/infrastructure/storage：MinIO 原文与 JSON 产物的流式存取。
-- app/infrastructure/tasks：两个独立 Worker 的组合根和轮询生命周期。
-
-依赖方向固定为 API/Worker → Application → Domain/Ports；Infrastructure 实现 Ports。业务层不得反向依赖 FastAPI、SQLAlchemy、MinIO 或 DeepSeek SDK 细节。
-
-### 3.2 外部资源职责
+### 3 外部资源职责
 
 - PostgreSQL：保存文档元数据、任务状态、结论、证据审计、人工审核、类别画像和向量元数据。
 - MinIO：保存原始 PDF/DOCX、MinerU JSON、DocumentIR 和逐块型号范围派生 JSON。
@@ -198,127 +169,6 @@
 - 任一校验或数据库写入失败时事务回滚；外部向量生成失败调用 mark_embedding_failed，把类别设置为 FAILED。
 - PostgreSQL 不保存 embedding 值，不提供 find_similar；候选召回、ACTIVE/READY 过滤和相似度排序由 Elasticsearch 适配层负责。
 
-## 8. PostgreSQL 业务表清单
-
-当前共 9 张业务表。
-
-### 8.1 ori_documents
-
-用途：保存原始产品文档的每个内部版本。
-
-关键字段：id、file_name、file_format、file_hash、version、upload_date、page_count、object_key。
-
-约束：
-
-- file_format 只允许 PDF、DOCX。
-- version 大于等于 1。
-- page_count 为空或非负。
-- file_name 与 version 唯一。
-- 当前表没有失效日期字段。
-
-### 8.2 product_document_scope_analyses
-
-用途：一份 ori_documents 对应的唯一第一阶段范围任务。
-
-关键字段：document_id、status、machine_decision、final_decision、products、source_stage、page_count、三个解析对象键、error_code、version、attempt_count、lease_owner、lease_until、时间戳。
-
-约束与关系：
-
-- document_id 外键指向 ori_documents，删除策略 RESTRICT。
-- document_id 唯一，保证一份文档只有一个父分析。
-- 状态、结论和阶段受枚举 CHECK 约束。
-- status 与 lease_until 建立领取索引。
-
-### 8.3 product_document_analysis_steps
-
-用途：保存第一阶段每次 LLM 证据步骤。
-
-关键字段：analysis_id、stage、attempt_number、candidate_block_ids、decision、output_json、created_at。
-
-约束与关系：
-
-- analysis_id 外键指向 product_document_scope_analyses，删除策略 RESTRICT。
-- analysis_id、stage、attempt_number 唯一。
-- candidate_block_ids 只允许引用本次提供给 LLM 的候选证据。
-
-### 8.4 product_document_human_reviews
-
-用途：追加保存 UNKNOWN 的人工最终判定历史。
-
-关键字段：analysis_id、decision、products、created_at。
-
-约束与关系：
-
-- analysis_id 外键指向 product_document_scope_analyses，删除策略 RESTRICT。
-- decision 只允许 SINGLE 或 MULTIPLE。
-- 人工记录不覆盖 product_document_analysis_steps。
-
-### 8.5 product_document_model_scope_analyses
-
-用途：保存最终 MULTIPLE 父分析的唯一第二阶段逐块型号范围任务。
-
-关键字段：product_scope_analysis_id、status、models、result_object_key、error_code、version、attempt_count、lease_owner、lease_until、时间戳。
-
-约束与关系：
-
-- product_scope_analysis_id 外键指向 product_document_scope_analyses，删除策略 RESTRICT。
-- product_scope_analysis_id 唯一。
-- models JSON 数组至少两个元素。
-- status 与 lease_until 建立领取索引。
-
-### 8.6 product_categories
-
-用途：保存人工维护的类别当前主体。
-
-关键字段：id、name、parent_id、category_level、definition、keywords、search_boost_terms、status、embedding_status、时间戳。
-
-约束与关系：
-
-- name 唯一。
-- parent_id 自关联且不得等于自身，删除策略 RESTRICT。
-- category_level 大于等于 1。
-- ACTIVE 类别定义不能为空。
-
-### 8.7 product_category_features
-
-用途：保存类别当前五类聚合语义。
-
-关键字段：category_id、aspect、content、时间戳。
-
-约束与关系：
-
-- category_id 外键指向 product_categories，删除策略 CASCADE。
-- category_id、aspect 唯一；每个类别的五个方面各有且仅有一条。
-- aspect 固定为功能、用途、适用场景、适用对象和核心技术，与 Product 五类画像一致。
-- content 使用 `1.feature_text：description` 的多行格式保存原始事实；描述不再单独存列。
-
-### 8.8 product_category_boundaries
-
-用途：保存一对易混淆类别的当前边界及双方各自特征。
-
-关键字段：category_a_id、category_b_id、category_a_features、category_b_features、status、时间戳。
-
-约束与关系：
-
-- 两个类别外键均指向 product_categories，删除策略 RESTRICT。
-- category_a_id 必须小于 category_b_id。
-- category_a_id 与 category_b_id 组合唯一。
-- 两侧特征数组分别描述 UUID 规范化后 A、B 类别的边界特征；不再保存关键差异摘要或共有特征。
-
-### 8.9 product_category_embeddings
-
-用途：保存 Elasticsearch 六类向量的生成元数据，不保存向量值。
-
-关键字段：category_id、vector_type、source_text、source_hash、model_name、dimension、时间戳。
-
-约束与关系：
-
-- category_id 外键指向 product_categories，删除策略 CASCADE。
-- category_id 与 vector_type 唯一，也是 Elasticsearch 文档的稳定业务键。
-- model_name 固定为 qwen3.7-text-embedding。
-- dimension 固定为 1024。
-- source_hash 是 64 位 SHA-256 十六进制文本。
-
 ## 9. 对象存储契约
 
 ### 9.1 原始文档
@@ -326,22 +176,6 @@
 路径：ori-documents/{sha256前2位}/{sha256}.pdf 或 .docx
 
 相同字节内容共享稳定对象键；数据库仍按文件名和内部版本保存文档记录。
-
-### 9.2 PDF 解析产物
-
-- product-scope/{document_id}/mineru-{parser_version}/middle.json
-- product-scope/{document_id}/mineru-{parser_version}/content_list.json
-- product-scope/{document_id}/mineru-{parser_version}/document_ir-v2.0.json
-
-### 9.3 DOCX 解析产物
-
-- product-scope/{document_id}/docx-ooxml-1.1/document_ir-v2.0.json
-
-### 9.4 逐块型号范围产物
-
-- product-scope/{document_id}/model-scope-1.0/attempt-{attempt}/document_ir-model-scope-v1.0.json
-
-每次重试使用新的 attempt 路径，不能覆盖原始 DocumentIR 或之前尝试的派生结果。
 
 ## 10. 事务、幂等、租约与补偿
 

@@ -23,6 +23,10 @@ from app.application.classify_bid_document_section import (
     BidDocumentSectionAnalysisConflictError,
     BidDocumentSectionAnalysisNotFoundError,
 )
+from app.application.extract_bid_device_library import (
+    BidDeviceLibraryConflictError,
+    BidDeviceLibraryNotFoundError,
+)
 from app.shared.exceptions import (
     FileTooLargeError,
     InvalidDocumentError,
@@ -110,6 +114,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | ProductCategoryClassificationNotFoundError
             | BidDocumentNotFoundError
             | BidDocumentSectionAnalysisNotFoundError
+            | BidDeviceLibraryNotFoundError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -127,6 +132,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | ProductCategoryClassificationConflictError
             | InvalidProductCategoryReviewError
             | BidDocumentSectionAnalysisConflictError
+            | BidDeviceLibraryConflictError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -148,6 +154,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ProductCategoryClassificationNotFoundError, not_found_handler)
     app.add_exception_handler(BidDocumentNotFoundError, not_found_handler)
     app.add_exception_handler(BidDocumentSectionAnalysisNotFoundError, not_found_handler)
+    app.add_exception_handler(BidDeviceLibraryNotFoundError, not_found_handler)
     app.add_exception_handler(ProductScopeAnalysisConflictError, analysis_conflict_handler)
     app.add_exception_handler(
         ProductModelScopeAnalysisConflictError,
@@ -164,6 +171,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
         BidDocumentSectionAnalysisConflictError,
         analysis_conflict_handler,
     )
+    app.add_exception_handler(BidDeviceLibraryConflictError, analysis_conflict_handler)
 
 
 app = create_app()

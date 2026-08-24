@@ -15,6 +15,9 @@ from app.infrastructure.db.models.bid_document import BidDocumentModel
 from app.infrastructure.db.models.bid_document_section import (
     BidDocumentSectionAnalysisModel,
 )
+from app.infrastructure.db.models.bid_device_library import (
+    BidDeviceLibraryExtractionModel,
+)
 from app.infrastructure.db.session import get_session_factory
 from app.main import create_app
 from app.shared.config import Settings, get_settings
@@ -60,6 +63,8 @@ def test_concurrent_bid_uploads_use_selected_type_and_reject_type_conflict(
         assert changed.json()["analysis_status"] == "QUEUED"
         assert retry.json()["id"] == first.json()["id"]
         assert retry.json()["analysis_id"] == first.json()["analysis_id"]
+        assert first.json()["device_library_status"] == "WAITING_FOR_SECTION"
+        assert retry.json()["device_library_analysis_id"] == first.json()["device_library_analysis_id"]
         assert conflict.json() == {
             "detail": "同名同内容文件已存在，且指定的 document_type 与现有记录不一致。"
         }
@@ -176,6 +181,11 @@ async def _delete_test_metadata(database_url: str, file_name: str) -> None:
         async with session_factory() as session:
             document_ids = select(BidDocumentModel.id).where(
                 BidDocumentModel.file_name == file_name
+            )
+            await session.execute(
+                delete(BidDeviceLibraryExtractionModel).where(
+                    BidDeviceLibraryExtractionModel.document_id.in_(document_ids)
+                )
             )
             await session.execute(
                 delete(BidDocumentSectionAnalysisModel).where(

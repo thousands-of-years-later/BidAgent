@@ -83,6 +83,22 @@ from app.shared.constants import (
     DEFAULT_BID_SECTION_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_BID_SECTION_WORKER_LEASE_SECONDS,
     DEFAULT_BID_SECTION_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_BID_DEVICE_API_PAGE_SIZE,
+    DEFAULT_BID_DEVICE_MAX_ARTIFACT_BYTES,
+    DEFAULT_BID_DEVICE_MAX_OUTPUT_TOKENS,
+    DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+    DEFAULT_BID_DEVICE_SPOOLED_MEMORY_BYTES,
+    DEFAULT_BID_DEVICE_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_BID_DEVICE_WORKER_LEASE_SECONDS,
+    DEFAULT_BID_DEVICE_WORKER_POLL_INTERVAL_SECONDS,
+    MAX_BID_DEVICE_API_PAGE_SIZE,
+    DEFAULT_VISION_MAX_IMAGE_BYTES,
+    DEFAULT_VISION_MAX_IMAGES_PER_REQUEST,
+    DEFAULT_VISION_MAX_OUTPUT_TOKENS,
+    DEFAULT_VISION_MAX_RETRIES,
+    DEFAULT_VISION_RENDER_DPI,
+    DEFAULT_VISION_RETRY_BACKOFF_SECONDS,
+    DEFAULT_VISION_TIMEOUT_SECONDS,
     DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH,
     MAX_EMBEDDING_BATCH_SIZE,
     SUPPORTED_EMBEDDING_DIMENSIONS,
@@ -431,6 +447,100 @@ class Settings(BaseSettings):
         validation_alias="BID_SECTION_WORKER_HEARTBEAT_SECONDS",
         gt=0,
     )
+    bid_device_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="BID_DEVICE_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    bid_device_worker_lease_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_WORKER_LEASE_SECONDS,
+        validation_alias="BID_DEVICE_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    bid_device_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="BID_DEVICE_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
+    bid_device_spooled_memory_bytes: int = Field(
+        default=DEFAULT_BID_DEVICE_SPOOLED_MEMORY_BYTES,
+        validation_alias="BID_DEVICE_SPOOLED_MEMORY_BYTES",
+        gt=0,
+    )
+    bid_device_max_artifact_bytes: int = Field(
+        default=DEFAULT_BID_DEVICE_MAX_ARTIFACT_BYTES,
+        validation_alias="BID_DEVICE_MAX_ARTIFACT_BYTES",
+        gt=0,
+    )
+    bid_device_prompt_batch_characters: int = Field(
+        default=DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+        validation_alias="BID_DEVICE_PROMPT_BATCH_CHARACTERS",
+        gt=0,
+    )
+    bid_device_max_output_tokens: int = Field(
+        default=DEFAULT_BID_DEVICE_MAX_OUTPUT_TOKENS,
+        validation_alias="BID_DEVICE_MAX_OUTPUT_TOKENS",
+        gt=0,
+    )
+    bid_device_api_page_size: int = Field(
+        default=DEFAULT_BID_DEVICE_API_PAGE_SIZE,
+        validation_alias="BID_DEVICE_API_PAGE_SIZE",
+        gt=0,
+        le=MAX_BID_DEVICE_API_PAGE_SIZE,
+    )
+    bid_device_api_max_page_size: int = Field(
+        default=MAX_BID_DEVICE_API_PAGE_SIZE,
+        validation_alias="BID_DEVICE_API_MAX_PAGE_SIZE",
+        gt=0,
+        le=MAX_BID_DEVICE_API_PAGE_SIZE,
+    )
+    vision_base_url: str | None = Field(
+        default=None,
+        validation_alias="VISION_BASE_URL",
+    )
+    vision_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="VISION_API_KEY",
+    )
+    vision_model: str | None = Field(
+        default=None,
+        validation_alias="VISION_MODEL",
+    )
+    vision_timeout_seconds: float = Field(
+        default=DEFAULT_VISION_TIMEOUT_SECONDS,
+        validation_alias="VISION_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    vision_max_retries: int = Field(
+        default=DEFAULT_VISION_MAX_RETRIES,
+        validation_alias="VISION_MAX_RETRIES",
+        ge=0,
+    )
+    vision_retry_backoff_seconds: float = Field(
+        default=DEFAULT_VISION_RETRY_BACKOFF_SECONDS,
+        validation_alias="VISION_RETRY_BACKOFF_SECONDS",
+        ge=0,
+    )
+    vision_max_output_tokens: int = Field(
+        default=DEFAULT_VISION_MAX_OUTPUT_TOKENS,
+        validation_alias="VISION_MAX_OUTPUT_TOKENS",
+        gt=0,
+    )
+    vision_max_images_per_request: int = Field(
+        default=DEFAULT_VISION_MAX_IMAGES_PER_REQUEST,
+        validation_alias="VISION_MAX_IMAGES_PER_REQUEST",
+        gt=0,
+    )
+    vision_max_image_bytes: int = Field(
+        default=DEFAULT_VISION_MAX_IMAGE_BYTES,
+        validation_alias="VISION_MAX_IMAGE_BYTES",
+        gt=0,
+    )
+    vision_render_dpi: int = Field(
+        default=DEFAULT_VISION_RENDER_DPI,
+        validation_alias="VISION_RENDER_DPI",
+        gt=0,
+    )
     model_scope_spooled_memory_bytes: int = Field(
         default=DEFAULT_MODEL_SCOPE_SPOOLED_MEMORY_BYTES,
         validation_alias="MODEL_SCOPE_SPOOLED_MEMORY_BYTES",
@@ -463,7 +573,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_embedding_configuration(self) -> Settings:
-        """统一校验 MinerU、Embedding、Rerank 与 Worker 的跨字段约束。"""
+        """统一校验 MinerU、Embedding、Rerank 与各 Worker 的跨字段约束。"""
         if self.mineru_model_version not in SUPPORTED_MINERU_MODEL_VERSIONS:
             raise ValueError("MINERU_MODEL_VERSION is not supported")
         if not self.mineru_language.strip():
@@ -521,6 +631,34 @@ class Settings(BaseSettings):
             raise ValueError(
                 "BID_SECTION_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
             )
+        if self.bid_device_worker_heartbeat_seconds >= self.bid_device_worker_lease_seconds:
+            raise ValueError(
+                "BID_DEVICE_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
+        if self.bid_device_api_page_size > self.bid_device_api_max_page_size:
+            raise ValueError(
+                "BID_DEVICE_API_PAGE_SIZE must not exceed maximum page size"
+            )
+        vision_values = (
+            self.vision_base_url,
+            self.vision_api_key,
+            self.vision_model,
+        )
+        if any(value is not None for value in vision_values) and not all(
+            value is not None for value in vision_values
+        ):
+            raise ValueError(
+                "VISION_BASE_URL, VISION_API_KEY and VISION_MODEL must be configured together"
+            )
+        if self.vision_base_url is not None and not self.vision_base_url.strip():
+            raise ValueError("VISION_BASE_URL must not be blank")
+        if self.vision_model is not None and not self.vision_model.strip():
+            raise ValueError("VISION_MODEL must not be blank")
+        if (
+            self.vision_api_key is not None
+            and not self.vision_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("VISION_API_KEY must not be blank")
         return self
 
 

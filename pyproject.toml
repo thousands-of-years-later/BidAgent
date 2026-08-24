@@ -9,6 +9,8 @@ runtime = [
     "pydantic-settings==2.14.2",
     "python-docx==1.2.0",
     "python-multipart==0.0.32",
+    "pypdfium2==5.13.0",
+    "Pillow==12.3.0",
     "scalar-fastapi==1.8.2",
     "sqlalchemy[asyncio]==2.0.51",
     "tokenizers==0.23.1",

@@ -9,6 +9,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
 from app.domain.document_ir import DocumentBlockType
+from app.business.bid_parsing.tender_device_library import TenderTableGridParser
 from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
 
@@ -222,3 +223,49 @@ def test_recognizes_localized_chinese_toc_style_name() -> None:
     extraction = DocxOOXMLExtractor().extract(_save_document(document))
 
     assert extraction.blocks[0].type is DocumentBlockType.INDEX
+
+
+def test_expands_horizontal_grid_span_into_a_rectangular_logical_table() -> None:
+    """真实招标参数表的备注行横跨两列，展开后才能进入 Markdown 流程。"""
+    document = Document()
+    table = document.add_table(rows=3, cols=3)
+    for column, value in enumerate(("设备名称", "序号", "具体技术参数")):
+        table.cell(0, column).text = value
+    # 附表路径中的设备名位于表格上方，参数表设备名列允许为空；该空首列不能被
+    # 管道表的外框清理误删。
+    for column, value in enumerate(("", "1", "清洗参数")):
+        table.cell(1, column).text = value
+    table.cell(2, 0).text = "备注"
+    merged = table.cell(2, 1).merge(table.cell(2, 2))
+    merged.text = "星号参数需要证明材料"
+
+    extraction = DocxOOXMLExtractor().extract(_save_document(document))
+    table_block = extraction.blocks[0]
+    grid = TenderTableGridParser().parse(table_block)
+
+    assert [len(row) for row in grid.rows] == [3, 3, 3]
+    assert [cell.text for cell in grid.rows[1]] == ["", "1", "清洗参数"]
+    assert [cell.text for cell in grid.rows[2]] == [
+        "备注",
+        "星号参数需要证明材料",
+        "星号参数需要证明材料",
+    ]
+
+
+def test_expands_vertical_merge_with_the_restart_cell_text() -> None:
+    """纵向合并的续接单元格必须继承起始值，不能生成空设备归属。"""
+    document = Document()
+    table = document.add_table(rows=3, cols=2)
+    table.cell(0, 0).text = "设备名称"
+    table.cell(0, 1).text = "参数"
+    merged = table.cell(1, 0).merge(table.cell(2, 0))
+    merged.text = "血气分析仪"
+    table.cell(1, 1).text = "检测项目"
+    table.cell(2, 1).text = "样本量"
+
+    extraction = DocxOOXMLExtractor().extract(_save_document(document))
+    table_block = extraction.blocks[0]
+    grid = TenderTableGridParser().parse(table_block)
+
+    assert [cell.text for cell in grid.rows[1]] == ["血气分析仪", "检测项目"]
+    assert [cell.text for cell in grid.rows[2]] == ["血气分析仪", "样本量"]

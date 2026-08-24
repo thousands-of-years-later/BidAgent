@@ -22,6 +22,10 @@ from app.domain.bid_document_section import (
     BidDocumentSectionAnalysis,
     BidDocumentSectionAnalysisStatus,
 )
+from app.domain.bid_device_library import (
+    BidDeviceLibraryExtraction,
+    BidDeviceLibraryStatus,
+)
 from app.domain.ori_document import DocumentFormat
 from app.shared.constants import BID_DOCUMENT_OBJECT_KEY_PREFIX, MAX_FILE_NAME_LENGTH
 from app.shared.exceptions import (
@@ -153,6 +157,28 @@ class FakeBidDocumentSectionAnalysisRepository:
         return analysis
 
 
+class FakeBidDeviceLibraryRepository:
+    def __init__(self) -> None:
+        self.extractions: dict[UUID, BidDeviceLibraryExtraction] = {}
+
+    async def create_or_get(self, document_id):
+        existing = self.extractions.get(document_id)
+        if existing is not None:
+            return existing
+        extraction = BidDeviceLibraryExtraction(
+            id=uuid4(),
+            document_id=document_id,
+            status=BidDeviceLibraryStatus.WAITING_FOR_SECTION,
+            version=1,
+            generation=1,
+            attempt_count=0,
+            created_at=FIXED_UPLOAD_DATE,
+            updated_at=FIXED_UPLOAD_DATE,
+        )
+        self.extractions[document_id] = extraction
+        return extraction
+
+
 def _make_upload_file(
     content: bytes = VALID_PDF,
     *,
@@ -175,6 +201,7 @@ def _build_handler(
     return UploadBidDocumentHandler(
         repository=repository,
         analysis_repository=FakeBidDocumentSectionAnalysisRepository(),
+        device_library_repository=FakeBidDeviceLibraryRepository(),
         object_storage=storage,
         max_upload_size_bytes=max_upload_size_bytes,
         upload_chunk_size_bytes=UPLOAD_CHUNK_SIZE_BYTES,
@@ -239,6 +266,11 @@ async def test_upload_docx_uses_the_same_validation_contract() -> None:
     assert result.document.file_format is DocumentFormat.DOCX
     assert result.document.document_type is BidDocumentType.TENDER_DOCUMENT
     assert result.section_analysis is not None
+    assert result.device_library_analysis is not None
+    assert (
+        result.device_library_analysis.status
+        is BidDeviceLibraryStatus.WAITING_FOR_SECTION
+    )
     assert (
         result.section_analysis.status
         is BidDocumentSectionAnalysisStatus.QUEUED
@@ -277,6 +309,9 @@ async def test_same_name_versions_changed_content_and_deduplicates_retry() -> No
     assert retry.section_analysis is not None
     assert first.section_analysis is not None
     assert retry.section_analysis.id == first.section_analysis.id
+    assert retry.device_library_analysis is not None
+    assert first.device_library_analysis is not None
+    assert retry.device_library_analysis.id == first.device_library_analysis.id
     assert changed.created is True
     assert changed.document.version == 2
     assert (
@@ -284,6 +319,7 @@ async def test_same_name_versions_changed_content_and_deduplicates_retry() -> No
         is BidDocumentType.DEVICE_PARAMETER_DOCUMENT
     )
     assert changed.section_analysis is None
+    assert changed.device_library_analysis is None
     assert len(repository.documents) == 2
     assert len(storage.uploads) == 2
 

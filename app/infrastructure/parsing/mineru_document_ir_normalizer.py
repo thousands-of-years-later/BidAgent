@@ -16,6 +16,8 @@ DOCUMENT_IR_SCHEMA_VERSION = "2.0"
 MINERU_PARSER_NAME = "MinerU"
 CONTENT_LIST_ARTIFACT_NAME = "content_list.json"
 MIDDLE_JSON_ARTIFACT_NAME = "middle.json"
+TABLE_CAPTION_FIELD = "table_caption"
+TABLE_CAPTION_BLOCK_SUFFIX = "tc"
 
 
 class MinerUDocumentIRNormalizer:
@@ -103,6 +105,17 @@ class MinerUDocumentIRNormalizer:
             if not isinstance(page_idx, int) or page_idx not in blocks_by_page:
                 raise ValueError("MinerU content item references an unknown page")
             block_type, level = self._map_content_type(item)
+            if block_type is DocumentBlockType.TABLE:
+                # MinerU 把视觉上位于参数表上方的“附表X：设备名”保存在
+                # table_caption，而 table_body 只含网格。若丢弃 caption，PDF 会直接
+                # 越过最高优先级附表路径。表题必须作为独立 TEXT 放在原表之前，
+                # 同时保留精确 JSON 指针，不能把它拼进表格 HTML 破坏逻辑行。
+                self._append_table_caption_blocks(
+                    item=item,
+                    content_index=content_index,
+                    page_idx=page_idx,
+                    blocks_by_page=blocks_by_page,
+                )
             text = self._extract_content_list_text(item).strip()
             if not text and block_type not in {
                 DocumentBlockType.IMAGE,
@@ -124,6 +137,54 @@ class MinerUDocumentIRNormalizer:
             blocks_by_page[page_idx].append(block)
             if block_type is DocumentBlockType.PAGE_NUMBER and text:
                 printed_labels[page_idx].add(text)
+
+    def _append_table_caption_blocks(
+        self,
+        *,
+        item: dict[str, Any],
+        content_index: int,
+        page_idx: int,
+        blocks_by_page: dict[int, list[DocumentBlock]],
+    ) -> None:
+        """按 MinerU 原顺序保存表题；空表题不生成伪造正文块。"""
+        raw_captions = item.get(TABLE_CAPTION_FIELD)
+        if raw_captions is None:
+            return
+        if isinstance(raw_captions, str):
+            captions = ((raw_captions, f"/{content_index}/{TABLE_CAPTION_FIELD}"),)
+        elif isinstance(raw_captions, list) and all(
+            isinstance(caption, str) for caption in raw_captions
+        ):
+            captions = tuple(
+                (
+                    caption,
+                    f"/{content_index}/{TABLE_CAPTION_FIELD}/{caption_index}",
+                )
+                for caption_index, caption in enumerate(raw_captions)
+            )
+        else:
+            raise ValueError("MinerU table_caption must be a string or string array")
+
+        for caption_index, (raw_caption, source_pointer) in enumerate(captions):
+            caption = raw_caption.strip()
+            if not caption:
+                continue
+            blocks_by_page[page_idx].append(
+                DocumentBlock(
+                    id=(
+                        f"p{page_idx + 1:04d}-cl{content_index:04d}-"
+                        f"{TABLE_CAPTION_BLOCK_SUFFIX}{caption_index:04d}"
+                    ),
+                    type=DocumentBlockType.TEXT,
+                    text=caption,
+                    bbox=self._parse_bbox(item.get("bbox")),
+                    source=DocumentBlockSource(
+                        artifact=CONTENT_LIST_ARTIFACT_NAME,
+                        source_pointer=source_pointer,
+                        mineru_page_idx=page_idx,
+                    ),
+                )
+            )
 
     def _append_index_blocks(
         self,

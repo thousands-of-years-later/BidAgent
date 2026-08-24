@@ -12,9 +12,13 @@ from app.application.ports.bid_document_repository import BidDocumentRepository
 from app.application.ports.bid_document_section_analysis_repository import (
     BidDocumentSectionAnalysisRepository,
 )
+from app.application.ports.bid_device_library_repository import (
+    BidDeviceLibraryRepository,
+)
 from app.application.ports.object_storage import ObjectStorage
 from app.domain.bid_document import BidDocument, BidDocumentType
 from app.domain.bid_document_section import BidDocumentSectionAnalysis
+from app.domain.bid_device_library import BidDeviceLibraryExtraction
 from app.shared.constants import (
     BID_DOCUMENT_OBJECT_KEY_PREFIX,
     DEFAULT_MAX_UPLOAD_SIZE_BYTES,
@@ -48,6 +52,7 @@ class UploadBidDocumentResult:
     document: BidDocument
     created: bool
     section_analysis: BidDocumentSectionAnalysis | None
+    device_library_analysis: BidDeviceLibraryExtraction | None = None
 
 
 class UploadBidDocumentHandler:
@@ -58,6 +63,7 @@ class UploadBidDocumentHandler:
         repository: BidDocumentRepository,
         analysis_repository: BidDocumentSectionAnalysisRepository,
         object_storage: ObjectStorage,
+        device_library_repository: BidDeviceLibraryRepository | None = None,
         max_upload_size_bytes: int = DEFAULT_MAX_UPLOAD_SIZE_BYTES,
         upload_chunk_size_bytes: int = DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
         now: Callable[[], datetime] | None = None,
@@ -65,6 +71,7 @@ class UploadBidDocumentHandler:
     ) -> None:
         self._repository = repository
         self._analysis_repository = analysis_repository
+        self._device_library_repository = device_library_repository
         self._object_storage = object_storage
         self._validator = DocumentUploadValidator(
             max_upload_size_bytes=max_upload_size_bytes,
@@ -98,10 +105,12 @@ class UploadBidDocumentHandler:
                     raise BidDocumentTypeConflictError(
                         BID_DOCUMENT_TYPE_CONFLICT_MESSAGE
                     )
+                section_analysis, device_library = await self._ensure_analyses(existing)
                 return UploadBidDocumentResult(
                     document=existing,
                     created=False,
-                    section_analysis=await self._ensure_section_analysis(existing),
+                    section_analysis=section_analysis,
+                    device_library_analysis=device_library,
                 )
 
             latest_version = await self._repository.get_latest_version(upload.file_name)
@@ -129,17 +138,25 @@ class UploadBidDocumentHandler:
                 document_type=command.document_type,
             )
             persisted = await self._repository.add(document)
+            section_analysis, device_library = await self._ensure_analyses(persisted)
             return UploadBidDocumentResult(
                 document=persisted,
                 created=True,
-                section_analysis=await self._ensure_section_analysis(persisted),
+                section_analysis=section_analysis,
+                device_library_analysis=device_library,
             )
 
-    async def _ensure_section_analysis(
+    async def _ensure_analyses(
         self,
         document: BidDocument,
-    ) -> BidDocumentSectionAnalysis | None:
-        """仅为招标文件在当前上传事务内幂等创建章节任务。"""
+    ) -> tuple[BidDocumentSectionAnalysis | None, BidDeviceLibraryExtraction | None]:
+        """仅为招标文件依次幂等创建章节任务及其设备库子任务。"""
         if document.document_type is not BidDocumentType.TENDER_DOCUMENT:
-            return None
-        return await self._analysis_repository.create_or_get(document.id)
+            return None, None
+        section = await self._analysis_repository.create_or_get(document.id)
+        device_library = (
+            await self._device_library_repository.create_or_get(document.id)
+            if self._device_library_repository is not None
+            else None
+        )
+        return section, device_library
