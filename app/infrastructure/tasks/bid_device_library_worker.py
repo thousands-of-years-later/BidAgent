@@ -45,6 +45,7 @@ from app.infrastructure.storage.minio_factory import build_minio_object_storage
 from app.shared.config import Settings, get_settings
 from app.shared.constants import DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS
 from app.shared.exceptions import PersistenceError
+from app.domain.bid_document import BidDocumentType
 
 
 LOGGER = logging.getLogger(__name__)
@@ -90,6 +91,7 @@ class BidDeviceLibraryWorker:
             extraction = await repository.claim_next(
                 self._worker_id,
                 self._lease_deadline(),
+                BidDocumentType.TENDER_DOCUMENT,
             )
         if extraction is None:
             return False

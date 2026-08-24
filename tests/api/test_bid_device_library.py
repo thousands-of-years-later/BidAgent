@@ -141,3 +141,9 @@ def test_retry_conflict_and_openapi_contract() -> None:
     assert "VISION" in openapi["components"]["schemas"][
         "BidDeviceLibraryFailureStage"
     ]["enum"]
+    assert "PARSER" in openapi["components"]["schemas"][
+        "BidDeviceLibraryFailureStage"
+    ]["enum"]
+    assert "QUEUED" in openapi["components"]["schemas"][
+        "BidDeviceLibraryStatus"
+    ]["enum"]

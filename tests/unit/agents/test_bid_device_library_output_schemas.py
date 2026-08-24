@@ -5,8 +5,10 @@ from pydantic import ValidationError
 
 from app.agents.bid_device_library_output_schemas import (
     AtomicFactOutput,
+    CrossReferenceVerdict,
     DeviceLineIdentificationOutput,
     DeviceLineResult,
+    TableCrossReferenceOutput,
     TableDeviceNameExtractionOutput,
     TableDeviceNameOutput,
     TableHeaderAssessmentOutput,
@@ -83,6 +85,22 @@ def test_header_output_requires_only_verdict_and_forbids_evidence_fields() -> No
                 "evidence_cell_ids": ["table:r0c1"],
             }
         )
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    (CrossReferenceVerdict.HAS_REFERENCE, CrossReferenceVerdict.NO_REFERENCE),
+)
+def test_cross_reference_output_accepts_only_binary_verdicts(
+    verdict: CrossReferenceVerdict,
+) -> None:
+    """交叉引用判断必须二选一，不能再把不确定状态带入业务编排。"""
+    output = TableCrossReferenceOutput(verdict=verdict)
+
+    assert output.model_dump(mode="json") == {"verdict": verdict.value}
+
+    with pytest.raises(ValidationError):
+        TableCrossReferenceOutput.model_validate({"verdict": "UNKNOWN"})
 
 
 def test_table_device_name_output_requires_unique_rows_and_source_cells() -> None:

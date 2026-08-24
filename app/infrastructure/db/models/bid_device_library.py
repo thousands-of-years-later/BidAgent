@@ -19,6 +19,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.db.base import Base
+from app.shared.constants import OBJECT_KEY_MAX_LENGTH
 
 
 STATUS_LENGTH = 32
@@ -36,7 +37,7 @@ class BidDeviceLibraryExtractionModel(Base):
     __tablename__ = "bid_device_library_extractions"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('WAITING_FOR_SECTION','EXTRACTING','COMPLETED',"
+            "status IN ('QUEUED','WAITING_FOR_SECTION','EXTRACTING','COMPLETED',"
             "'NEEDS_HUMAN_REVIEW','FAILED')",
             name="ck_bid_device_library_status",
         ),
@@ -67,7 +68,7 @@ class BidDeviceLibraryExtractionModel(Base):
         ),
         CheckConstraint(
             "failure_stage IS NULL OR failure_stage IN "
-            "('ARTIFACT','TYPOGRAPHY','LLM','VISION','PERSISTENCE')",
+            "('PARSER','ARTIFACT','TYPOGRAPHY','LLM','VISION','PERSISTENCE')",
             name="ck_bid_device_library_failure_stage",
         ),
         CheckConstraint(
@@ -92,6 +93,15 @@ class BidDeviceLibraryExtractionModel(Base):
     extraction_path: Mapped[str | None] = mapped_column(String(PATH_LENGTH))
     llm_model_name: Mapped[str | None] = mapped_column(String(MODEL_NAME_LENGTH))
     vision_model_name: Mapped[str | None] = mapped_column(String(MODEL_NAME_LENGTH))
+    middle_json_object_key: Mapped[str | None] = mapped_column(
+        String(OBJECT_KEY_MAX_LENGTH)
+    )
+    content_list_object_key: Mapped[str | None] = mapped_column(
+        String(OBJECT_KEY_MAX_LENGTH)
+    )
+    document_ir_object_key: Mapped[str | None] = mapped_column(
+        String(OBJECT_KEY_MAX_LENGTH)
+    )
     prompt_versions: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)
     review_issues: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     failure_stage: Mapped[str | None] = mapped_column(String(STAGE_LENGTH))

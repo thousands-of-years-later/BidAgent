@@ -112,6 +112,34 @@ async def test_identify_device_lines_uses_json_and_validates_source_text() -> No
 
 
 @pytest.mark.asyncio
+async def test_identify_device_parameter_titles_uses_dedicated_title_contract() -> None:
+    captured: dict[str, object] = {}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return _response(
+            {"lines": [{"line_id": "b1:0", "device_names": ["监护仪"]}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        llm = DeepSeekBidDeviceLibraryLLM(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("secret"),
+            model="deepseek-v4-flash",
+            client=client,
+            max_retries=0,
+        )
+        output = await llm.identify_device_parameter_titles((LINE,))
+
+    assert output.lines[0].device_names == ("监护仪",)
+    messages = captured["messages"]
+    assert isinstance(messages, list)
+    assert "设备参数文件" in messages[0]["content"]
+    user_payload = json.loads(messages[1]["content"])
+    assert user_payload["titles"][0]["title_id"] == LINE.line_id
+
+
+@pytest.mark.asyncio
 async def test_identify_rejects_missing_line_and_hallucinated_name() -> None:
     responses = iter(
         [
@@ -540,3 +568,28 @@ async def test_cross_reference_rejects_cells_outside_second_logical_row_before_r
             await llm.detect_cross_reference((TABLE_HEADER_CELL,))
 
     assert request_count == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_reference_rejects_unknown_verdict_without_retry() -> None:
+    """二态契约下，模型返回 UNKNOWN 是不可重试的响应契约错误。"""
+    request_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return _response({"verdict": "UNKNOWN"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        llm = DeepSeekBidDeviceLibraryLLM(
+            base_url="https://api.deepseek.com",
+            api_key=SecretStr("secret"),
+            model="model",
+            client=client,
+            max_retries=2,
+            retry_backoff_seconds=0,
+        )
+        with pytest.raises(ValueError, match="contract"):
+            await llm.detect_cross_reference((TABLE_CELL,))
+
+    assert request_count == 1

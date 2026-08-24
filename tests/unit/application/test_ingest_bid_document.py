@@ -161,14 +161,18 @@ class FakeBidDeviceLibraryRepository:
     def __init__(self) -> None:
         self.extractions: dict[UUID, BidDeviceLibraryExtraction] = {}
 
-    async def create_or_get(self, document_id):
+    async def create_or_get(self, document_id, document_type):
         existing = self.extractions.get(document_id)
         if existing is not None:
             return existing
         extraction = BidDeviceLibraryExtraction(
             id=uuid4(),
             document_id=document_id,
-            status=BidDeviceLibraryStatus.WAITING_FOR_SECTION,
+            status=(
+                BidDeviceLibraryStatus.WAITING_FOR_SECTION
+                if document_type is BidDocumentType.TENDER_DOCUMENT
+                else BidDeviceLibraryStatus.QUEUED
+            ),
             version=1,
             generation=1,
             attempt_count=0,
@@ -236,6 +240,8 @@ async def test_upload_pdf_uses_user_selected_type_after_normalizing_file_name() 
     )
     assert repository.locked_names == ["项目招标文件.pdf"]
     assert result.section_analysis is None
+    assert result.device_library_analysis is not None
+    assert result.device_library_analysis.status is BidDeviceLibraryStatus.QUEUED
     assert storage.uploads == [
         (
             BID_DOCUMENT_OBJECT_KEY_PREFIX,
@@ -319,7 +325,8 @@ async def test_same_name_versions_changed_content_and_deduplicates_retry() -> No
         is BidDocumentType.DEVICE_PARAMETER_DOCUMENT
     )
     assert changed.section_analysis is None
-    assert changed.device_library_analysis is None
+    assert changed.device_library_analysis is not None
+    assert changed.device_library_analysis.status is BidDeviceLibraryStatus.QUEUED
     assert len(repository.documents) == 2
     assert len(storage.uploads) == 2
 

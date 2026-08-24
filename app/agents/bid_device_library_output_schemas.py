@@ -23,9 +23,10 @@ class TableParameterVerdict(StrEnum):
 
 
 class CrossReferenceVerdict(StrEnum):
+    """参数表第二逻辑行是否引用其他位置的强制二态结论。"""
+
     HAS_REFERENCE = "HAS_REFERENCE"
     NO_REFERENCE = "NO_REFERENCE"
-    UNKNOWN = "UNKNOWN"
 
 
 class DeviceLineResult(BaseModel):

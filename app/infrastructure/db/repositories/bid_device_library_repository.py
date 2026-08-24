@@ -12,6 +12,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.ports.bid_device_library_repository import TenderDeviceBundle
+from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.domain.bid_document import BidDocumentType
 from app.domain.bid_device_library import (
     BidDeviceExtractionPath,
     BidDeviceFactKind,
@@ -31,6 +33,7 @@ from app.infrastructure.db.models.bid_device_library import (
     TenderDeviceModel,
 )
 from app.infrastructure.db.models.bid_document_section import BidDocumentSectionAnalysisModel
+from app.infrastructure.db.models.bid_document import BidDocumentModel
 from app.shared.exceptions import PersistenceError
 
 
@@ -54,7 +57,9 @@ class SqlAlchemyBidDeviceLibraryRepository:
         self._new_id = new_id
 
     async def create_or_get(
-        self, document_id: UUID
+        self,
+        document_id: UUID,
+        document_type: BidDocumentType,
     ) -> BidDeviceLibraryExtraction:
         timestamp = self._now()
         statement = (
@@ -62,7 +67,7 @@ class SqlAlchemyBidDeviceLibraryRepository:
             .values(
                 id=self._new_id(),
                 document_id=document_id,
-                status=BidDeviceLibraryStatus.WAITING_FOR_SECTION.value,
+                status=self._initial_status(document_type).value,
                 prompt_versions={},
                 review_issues=[],
                 version=INITIAL_VERSION,
@@ -173,22 +178,24 @@ class SqlAlchemyBidDeviceLibraryRepository:
         return total, tuple(self._to_fact(model) for model in models)
 
     async def claim_next(
-        self, worker_id: str, lease_until: datetime
+        self,
+        worker_id: str,
+        lease_until: datetime,
+        document_type: BidDocumentType,
     ) -> BidDeviceLibraryExtraction | None:
         timestamp = self._now()
-        candidate = (
+        initial_status = self._initial_status(document_type)
+        candidate_query = (
             select(BidDeviceLibraryExtractionModel.id)
             .join(
-                BidDocumentSectionAnalysisModel,
-                BidDocumentSectionAnalysisModel.document_id
-                == BidDeviceLibraryExtractionModel.document_id,
+                BidDocumentModel,
+                BidDocumentModel.id == BidDeviceLibraryExtractionModel.document_id,
             )
             .where(
-                BidDocumentSectionAnalysisModel.status
-                == BidDocumentSectionAnalysisStatus.COMPLETED.value,
+                BidDocumentModel.document_type == document_type.value,
                 or_(
                     BidDeviceLibraryExtractionModel.status
-                    == BidDeviceLibraryStatus.WAITING_FOR_SECTION.value,
+                    == initial_status.value,
                     and_(
                         BidDeviceLibraryExtractionModel.status
                         == BidDeviceLibraryStatus.EXTRACTING.value,
@@ -196,7 +203,21 @@ class SqlAlchemyBidDeviceLibraryRepository:
                     ),
                 ),
             )
-            .order_by(BidDeviceLibraryExtractionModel.created_at)
+        )
+        if document_type is BidDocumentType.TENDER_DOCUMENT:
+            # PostgreSQL 禁止对外连接的可空侧使用 FOR UPDATE。招标
+            # 任务本来就必须存在已完成章节，因此在此使用内连接；
+            # 设备参数任务则完全不连接章节表。
+            candidate_query = candidate_query.join(
+                BidDocumentSectionAnalysisModel,
+                BidDocumentSectionAnalysisModel.document_id
+                == BidDeviceLibraryExtractionModel.document_id,
+            ).where(
+                BidDocumentSectionAnalysisModel.status
+                == BidDocumentSectionAnalysisStatus.COMPLETED.value,
+            )
+        candidate = (
+            candidate_query.order_by(BidDeviceLibraryExtractionModel.created_at)
             .with_for_update(skip_locked=True)
             .limit(1)
             .scalar_subquery()
@@ -221,6 +242,41 @@ class SqlAlchemyBidDeviceLibraryRepository:
         except SQLAlchemyError as error:
             raise PersistenceError("Bid device library claim failed") from error
         return self._to_extraction(model) if model is not None else None
+
+    async def save_parse_artifacts(
+        self,
+        extraction_id: UUID,
+        worker_id: str,
+        generation: int,
+        artifacts: ParsedDocumentArtifacts,
+    ) -> BidDeviceLibraryExtraction:
+        """只允许当前租约持有者登记已经写入对象存储的解析产物。"""
+        statement = (
+            update(BidDeviceLibraryExtractionModel)
+            .where(
+                BidDeviceLibraryExtractionModel.id == extraction_id,
+                BidDeviceLibraryExtractionModel.status
+                == BidDeviceLibraryStatus.EXTRACTING.value,
+                BidDeviceLibraryExtractionModel.lease_owner == worker_id,
+                BidDeviceLibraryExtractionModel.generation == generation,
+            )
+            .values(
+                middle_json_object_key=artifacts.middle_json_object_key,
+                content_list_object_key=artifacts.content_list_object_key,
+                document_ir_object_key=artifacts.document_ir_object_key,
+                version=BidDeviceLibraryExtractionModel.version + 1,
+                updated_at=self._now(),
+            )
+            .returning(BidDeviceLibraryExtractionModel)
+        )
+        try:
+            async with self._session.begin():
+                model = await self._session.scalar(statement)
+        except SQLAlchemyError as error:
+            raise PersistenceError("Bid device parse artifact save failed") from error
+        if model is None:
+            raise PersistenceError("Stale bid device worker cannot save parse artifacts")
+        return self._to_extraction(model)
 
     async def renew_lease(
         self,
@@ -407,16 +463,28 @@ class SqlAlchemyBidDeviceLibraryRepository:
         timestamp = self._now()
         try:
             async with self._transaction():
-                current = await self._session.scalar(
-                    select(BidDeviceLibraryExtractionModel)
+                row = (
+                    await self._session.execute(
+                    select(BidDeviceLibraryExtractionModel, BidDocumentModel.document_type)
+                    .join(
+                        BidDocumentModel,
+                        BidDocumentModel.id
+                        == BidDeviceLibraryExtractionModel.document_id,
+                    )
                     .where(BidDeviceLibraryExtractionModel.id == extraction_id)
                     .with_for_update()
-                )
+                    )
+                ).one_or_none()
+                current = row[0] if row is not None else None
                 if (
                     current is None
                     or current.status != BidDeviceLibraryStatus.FAILED.value
                 ):
                     raise PersistenceError("Bid device library is not FAILED")
+                try:
+                    document_type = BidDocumentType(row[1])
+                except (TypeError, ValueError) as error:
+                    raise PersistenceError("Bid device library document type is invalid") from error
                 await self._session.execute(
                     delete(TenderDeviceModel).where(
                         TenderDeviceModel.extraction_id == extraction_id
@@ -429,7 +497,7 @@ class SqlAlchemyBidDeviceLibraryRepository:
                         BidDeviceLibraryExtractionModel.status == BidDeviceLibraryStatus.FAILED.value,
                     )
                     .values(
-                        status=BidDeviceLibraryStatus.WAITING_FOR_SECTION.value,
+                        status=self._initial_status(document_type).value,
                         extraction_path=None,
                         llm_model_name=None,
                         vision_model_name=None,
@@ -520,6 +588,9 @@ class SqlAlchemyBidDeviceLibraryRepository:
                 extraction_path=(BidDeviceExtractionPath(model.extraction_path) if model.extraction_path else None),
                 llm_model_name=model.llm_model_name,
                 vision_model_name=model.vision_model_name,
+                middle_json_object_key=model.middle_json_object_key,
+                content_list_object_key=model.content_list_object_key,
+                document_ir_object_key=model.document_ir_object_key,
                 prompt_versions=model.prompt_versions,
                 review_issues=tuple(model.review_issues),
                 failure_stage=(BidDeviceLibraryFailureStage(model.failure_stage) if model.failure_stage else None),
@@ -534,6 +605,14 @@ class SqlAlchemyBidDeviceLibraryRepository:
             )
         except ValidationError as error:
             raise PersistenceError("Stored bid device library is invalid") from error
+
+    @staticmethod
+    def _initial_status(document_type: BidDocumentType) -> BidDeviceLibraryStatus:
+        if document_type is BidDocumentType.TENDER_DOCUMENT:
+            return BidDeviceLibraryStatus.WAITING_FOR_SECTION
+        if document_type is BidDocumentType.DEVICE_PARAMETER_DOCUMENT:
+            return BidDeviceLibraryStatus.QUEUED
+        raise ValueError("unsupported bid document type")
 
     @classmethod
     def _to_device(cls, model: TenderDeviceModel, fact_count: int) -> TenderDevice:

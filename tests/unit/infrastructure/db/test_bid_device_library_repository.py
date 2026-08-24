@@ -81,6 +81,7 @@ def test_human_review_finalization_requires_review_evidence() -> None:
 
 def test_extraction_model_and_mapping_preserve_visual_audit() -> None:
     assert "vision_model_name" in BidDeviceLibraryExtractionModel.__table__.columns
+    assert "document_ir_object_key" in BidDeviceLibraryExtractionModel.__table__.columns
     now = datetime.now(UTC)
     model = SimpleNamespace(
         id=uuid4(),
@@ -89,6 +90,9 @@ def test_extraction_model_and_mapping_preserve_visual_audit() -> None:
         extraction_path=BidDeviceExtractionPath.TABLE_FALLBACK.value,
         llm_model_name="text-model",
         vision_model_name="vision-model",
+        middle_json_object_key="device-parameter/middle.json",
+        content_list_object_key="device-parameter/content_list.json",
+        document_ir_object_key="device-parameter/document_ir-v2.0.json",
         prompt_versions={"table_device_vision": "2.0"},
         review_issues=[],
         failure_stage=None,
@@ -105,4 +109,7 @@ def test_extraction_model_and_mapping_preserve_visual_audit() -> None:
     extraction = SqlAlchemyBidDeviceLibraryRepository._to_extraction(model)
 
     assert extraction.vision_model_name == "vision-model"
+    assert extraction.document_ir_object_key.endswith("document_ir-v2.0.json")
+    assert BidDeviceLibraryStatus.QUEUED.value == "QUEUED"
+    assert BidDeviceLibraryFailureStage.PARSER.value == "PARSER"
     assert BidDeviceLibraryFailureStage.VISION.value == "VISION"

@@ -24,6 +24,7 @@ VISION_MODEL_NAME_MAX_LENGTH = 128
 class BidDeviceLibraryStatus(StrEnum):
     """招标设备信息库异步任务状态。"""
 
+    QUEUED = "QUEUED"
     WAITING_FOR_SECTION = "WAITING_FOR_SECTION"
     EXTRACTING = "EXTRACTING"
     COMPLETED = "COMPLETED"
@@ -34,6 +35,7 @@ class BidDeviceLibraryStatus(StrEnum):
 class BidDeviceLibraryFailureStage(StrEnum):
     """技术失败所在的受限阶段。"""
 
+    PARSER = "PARSER"
     ARTIFACT = "ARTIFACT"
     TYPOGRAPHY = "TYPOGRAPHY"
     LLM = "LLM"
@@ -105,6 +107,9 @@ class BidDeviceLibraryExtraction(BaseModel):
         default=None,
         max_length=VISION_MODEL_NAME_MAX_LENGTH,
     )
+    middle_json_object_key: str | None = None
+    content_list_object_key: str | None = None
+    document_ir_object_key: str | None = None
     prompt_versions: dict[str, str] = Field(default_factory=dict)
     review_issues: tuple[str, ...] = ()
     failure_stage: BidDeviceLibraryFailureStage | None = None

@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 
 from app.application.extract_bid_device_library import BidDeviceLibraryExecutionError
+from app.domain.bid_document import BidDocumentType
 from app.domain.bid_device_library import (
     BidDeviceLibraryExtraction,
     BidDeviceLibraryFailureStage,
@@ -57,8 +58,10 @@ class _Repository:
         self.item = _extraction()
         self.claimed = False
         self.failure = None
+        self.claimed_document_types = []
 
-    async def claim_next(self, worker_id, lease_until):
+    async def claim_next(self, worker_id, lease_until, document_type):
+        self.claimed_document_types.append(document_type)
         if self.claimed:
             return None
         self.claimed = True
@@ -116,6 +119,7 @@ async def test_worker_passes_owner_and_generation_to_handler(monkeypatch) -> Non
     assert await worker.run_once() is True
     assert executed == [(repository.item.id, "worker-test", 3)]
     assert injected_vision == [vision]
+    assert repository.claimed_document_types == [BidDocumentType.TENDER_DOCUMENT]
 
 
 @pytest.mark.asyncio

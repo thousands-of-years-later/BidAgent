@@ -18,6 +18,10 @@ from app.domain.bid_document_section import (
     BidDocumentSectionAnalysis,
     BidDocumentSectionAnalysisStatus,
 )
+from app.domain.bid_device_library import (
+    BidDeviceLibraryExtraction,
+    BidDeviceLibraryStatus,
+)
 from app.domain.ori_document import DocumentFormat
 from app.main import create_app
 from app.shared.exceptions import ObjectStorageUnavailableError, PersistenceError
@@ -138,6 +142,30 @@ class FakeBidDocumentSectionAnalysisRepository:
         return self.analyses[document_id]
 
 
+class FakeBidDeviceLibraryRepository:
+    def __init__(self) -> None:
+        self.extractions: dict[UUID, BidDeviceLibraryExtraction] = {}
+
+    async def create_or_get(self, document_id, document_type):
+        if document_id not in self.extractions:
+            status = (
+                BidDeviceLibraryStatus.WAITING_FOR_SECTION
+                if document_type is BidDocumentType.TENDER_DOCUMENT
+                else BidDeviceLibraryStatus.QUEUED
+            )
+            self.extractions[document_id] = BidDeviceLibraryExtraction(
+                id=uuid4(),
+                document_id=document_id,
+                status=status,
+                version=1,
+                generation=1,
+                attempt_count=0,
+                created_at=FIXED_UPLOAD_DATE,
+                updated_at=FIXED_UPLOAD_DATE,
+            )
+        return self.extractions[document_id]
+
+
 def _client(
     *,
     storage_failure: bool = False,
@@ -152,6 +180,7 @@ def _client(
     handler = UploadBidDocumentHandler(
         repository=repository,
         analysis_repository=FakeBidDocumentSectionAnalysisRepository(),
+        device_library_repository=FakeBidDeviceLibraryRepository(),
         object_storage=storage,
         max_upload_size_bytes=1024,
         upload_chunk_size_bytes=8,
@@ -208,9 +237,11 @@ def test_upload_uses_user_selected_type_and_preserves_idempotent_statuses() -> N
     assert body["version"] == 1
     assert body["page_count"] is None
     assert body["document_type"] == "DEVICE_PARAMETER_DOCUMENT"
-    assert body["message"] == "文件上传成功，已按用户指定类型保存。"
+    assert body["message"] == "文件上传成功，设备参数解析与设备信息提取已排队。"
     assert body["analysis_id"] is None
     assert body["analysis_status"] is None
+    assert body["device_library_analysis_id"] is not None
+    assert body["device_library_status"] == "QUEUED"
     assert retry.json()["id"] == body["id"]
     assert tender.json()["document_type"] == "TENDER_DOCUMENT"
     assert tender.json()["analysis_id"] is not None

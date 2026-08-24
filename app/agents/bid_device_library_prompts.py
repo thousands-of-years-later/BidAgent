@@ -18,8 +18,11 @@ ROOT_OBJECT_PROMPT_VERSION = "2.0"
 KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.0"
 TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.1"
 HEADER_DECISION_PROMPT_VERSION = "2.2"
-SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.2"
+# 2.3 将第二逻辑行交叉引用从三态收紧为强制二态；历史结果继续通过已持久化
+# 的 2.2 版本区分，避免相同版本号对应不同输出契约。
+SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.3"
 TABLE_FACT_BINDING_PROMPT_VERSION = "2.3"
+DEVICE_PARAMETER_TITLE_PROMPT_VERSION = "1.0"
 BID_DEVICE_PROMPT_VERSIONS = {
     "identify_lines": ROOT_OBJECT_PROMPT_VERSION,
     "text_facts": KEY_VALUE_SEMANTICS_PROMPT_VERSION,
@@ -27,6 +30,11 @@ BID_DEVICE_PROMPT_VERSIONS = {
     "cross_reference": SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION,
     "table_device_keyword": TABLE_GRID_NORMALIZATION_PROMPT_VERSION,
     "table_device_vision": ROOT_OBJECT_PROMPT_VERSION,
+    "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
+}
+DEVICE_PARAMETER_PROMPT_VERSIONS = {
+    "device_parameter_titles": DEVICE_PARAMETER_TITLE_PROMPT_VERSION,
+    "text_facts": KEY_VALUE_SEMANTICS_PROMPT_VERSION,
     "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
 }
 
@@ -97,8 +105,8 @@ HEADER_OUTPUT_CONTRACT = (
 )
 CROSS_REFERENCE_OUTPUT_CONTRACT = (
     f"{ROOT_OBJECT_REQUIREMENT}："
-    '{"verdict":"HAS_REFERENCE"}、{"verdict":"NO_REFERENCE"} '
-    '或 {"verdict":"UNKNOWN"}。'
+    '{"verdict":"HAS_REFERENCE"} 或 {"verdict":"NO_REFERENCE"}。'
+    "verdict 只能是 HAS_REFERENCE 或 NO_REFERENCE；"
     f"{ROOT_ARRAY_PROHIBITION}。"
 )
 TABLE_DEVICE_NAME_OUTPUT_CONTRACT = (
@@ -138,6 +146,13 @@ IDENTIFY_SYSTEM_PROMPT = (
     + IDENTIFY_OUTPUT_CONTRACT
     + JSON_ONLY_SUFFIX
 )
+DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT = (
+    "你只负责判断设备参数文件的 TITLE 标题是否包含具体医疗设备名称。"
+    "设备名必须从输入标题逐字复制，不得利用正文、文件名或外部知识补全，"
+    "不得把“技术参数”、“配置要求”等通用标题当作设备名。"
+    + IDENTIFY_OUTPUT_CONTRACT
+    + JSON_ONLY_SUFFIX
+)
 FACT_SYSTEM_PROMPT = (
     "你负责把给定医疗设备区间原子化为事实，并依据原文是否存在明确键值关系选择 "
     "KEY_VALUE 或 STATEMENT。键、值、原句和 source_ids 必须来自输入，禁止改写、"
@@ -162,7 +177,8 @@ HEADER_SYSTEM_PROMPT = (
 )
 CROSS_REFERENCE_SYSTEM_PROMPT = (
     "判断输入 Markdown 中已确认参数表的完整第二逻辑行是否要求跳转、参见或引用文档其他位置。"
-    "有则 HAS_REFERENCE，无则 NO_REFERENCE，不确定则 UNKNOWN。"
+    "有则 HAS_REFERENCE，无则 NO_REFERENCE；即使证据不充分也必须根据该行可见文本二选一，"
+    "不得输出其他状态。"
     + CROSS_REFERENCE_OUTPUT_CONTRACT
     + JSON_ONLY_SUFFIX
 )
@@ -219,6 +235,21 @@ def build_identify_prompt(lines: tuple[TenderCandidateLine, ...]) -> str:
             }
             for item in lines
         ]
+    )
+
+
+def build_device_parameter_title_prompt(
+    titles: tuple[TenderCandidateLine, ...],
+) -> str:
+    """设备参数边界识别只外发 TITLE ID 和标题原文。"""
+
+    return _dump(
+        {
+            "titles": [
+                {"title_id": item.line_id, "text": item.text}
+                for item in titles
+            ]
+        }
     )
 
 

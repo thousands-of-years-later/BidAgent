@@ -589,9 +589,6 @@ class RunBidDeviceLibraryExtractionHandler:
                     issues.append(REVIEW_TABLE_INVALID)
                     continue
                 cross = await self._llm.detect_cross_reference(second_row)
-                if cross.verdict is CrossReferenceVerdict.UNKNOWN:
-                    issues.append(REVIEW_TABLE_UNKNOWN)
-                    continue
                 if cross.verdict is CrossReferenceVerdict.HAS_REFERENCE:
                     continue
 

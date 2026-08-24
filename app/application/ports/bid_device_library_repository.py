@@ -5,6 +5,8 @@ from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
+from app.application.ports.document_parser import ParsedDocumentArtifacts
+from app.domain.bid_document import BidDocumentType
 from app.domain.bid_device_library import (
     BidDeviceExtractionPath,
     BidDeviceLibraryExtraction,
@@ -23,7 +25,11 @@ class TenderDeviceBundle:
 
 @runtime_checkable
 class BidDeviceLibraryRepository(Protocol):
-    async def create_or_get(self, document_id: UUID) -> BidDeviceLibraryExtraction: ...
+    async def create_or_get(
+        self,
+        document_id: UUID,
+        document_type: BidDocumentType,
+    ) -> BidDeviceLibraryExtraction: ...
     async def get_by_id(self, extraction_id: UUID) -> BidDeviceLibraryExtraction | None: ...
     async def get_by_document_id(self, document_id: UUID) -> BidDeviceLibraryExtraction | None: ...
     async def list_devices(self, extraction_id: UUID, offset: int, limit: int) -> tuple[int, tuple[TenderDevice, ...]]: ...
@@ -34,7 +40,19 @@ class BidDeviceLibraryRepository(Protocol):
         offset: int,
         limit: int,
     ) -> tuple[int, tuple[TenderDeviceFact, ...]]: ...
-    async def claim_next(self, worker_id: str, lease_until: datetime) -> BidDeviceLibraryExtraction | None: ...
+    async def claim_next(
+        self,
+        worker_id: str,
+        lease_until: datetime,
+        document_type: BidDocumentType,
+    ) -> BidDeviceLibraryExtraction | None: ...
+    async def save_parse_artifacts(
+        self,
+        extraction_id: UUID,
+        worker_id: str,
+        generation: int,
+        artifacts: ParsedDocumentArtifacts,
+    ) -> BidDeviceLibraryExtraction: ...
     async def renew_lease(self, extraction_id: UUID, worker_id: str, generation: int, lease_until: datetime) -> bool: ...
     async def finalize(
         self,

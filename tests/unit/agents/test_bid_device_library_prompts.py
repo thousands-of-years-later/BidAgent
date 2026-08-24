@@ -6,13 +6,16 @@ import pytest
 
 from app.agents.bid_device_library_prompts import (
     BID_DEVICE_PROMPT_VERSIONS,
+    DEVICE_PARAMETER_PROMPT_VERSIONS,
     CROSS_REFERENCE_SYSTEM_PROMPT,
+    DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT,
     FACT_SYSTEM_PROMPT,
     HEADER_SYSTEM_PROMPT,
     IDENTIFY_SYSTEM_PROMPT,
     TABLE_DEVICE_NAME_SYSTEM_PROMPT,
     TABLE_FACT_SYSTEM_PROMPT,
     build_fact_prompt,
+    build_device_parameter_title_prompt,
     build_header_prompt,
     build_table_device_name_prompt,
     build_table_device_cell_prompt,
@@ -21,6 +24,8 @@ from app.agents.bid_device_library_prompts import (
 )
 from app.application.ports.bid_device_library_llm import BidDevicePromptSource
 from app.business.bid_parsing.tender_device_library import (
+    CandidateReason,
+    TenderCandidateLine,
     TenderTableCell,
     TenderTableGrid,
     TenderTableGridParser,
@@ -33,7 +38,7 @@ ROOT_OBJECT_PROMPT_VERSION = "2.0"
 KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.0"
 TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.1"
 HEADER_DECISION_PROMPT_VERSION = "2.2"
-SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.2"
+SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.3"
 TABLE_FACT_BINDING_PROMPT_VERSION = "2.3"
 ROOT_OBJECT_REQUIREMENT = "输出根对象必须严格为"
 ROOT_ARRAY_PROHIBITION = "不得直接输出根数组"
@@ -53,6 +58,35 @@ def test_all_device_library_prompt_versions_record_contract_upgrade() -> None:
         "table_device_vision": ROOT_OBJECT_PROMPT_VERSION,
         "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
     }
+    assert DEVICE_PARAMETER_PROMPT_VERSIONS == {
+        "device_parameter_titles": "1.0",
+        "text_facts": KEY_VALUE_SEMANTICS_PROMPT_VERSION,
+        "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
+    }
+
+
+def test_device_parameter_title_prompt_is_title_only_and_source_faithful() -> None:
+    line = TenderCandidateLine(
+        line_id="title-1:title",
+        text="监护仪技术参数",
+        reasons=(CandidateReason.TITLE,),
+        order=1,
+        source_ref=TenderSourceReference(
+            block_id="title-1",
+            source_pointer="/title-1",
+        ),
+    )
+
+    payload = json.loads(build_device_parameter_title_prompt((line,)))
+
+    assert payload == {
+        "titles": [
+            {"title_id": "title-1:title", "text": "监护仪技术参数"}
+        ]
+    }
+    assert "逐字复制" in DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT
+    assert "不得利用正文" in DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT
+    assert '{"lines":[]}' in DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize(
@@ -76,7 +110,7 @@ def test_all_device_library_prompt_versions_record_contract_upgrade() -> None:
         (
             CROSS_REFERENCE_SYSTEM_PROMPT,
             '{"verdict":"HAS_REFERENCE"}',
-            '{"verdict":"UNKNOWN"}',
+            '{"verdict":"NO_REFERENCE"}',
         ),
         (
             TABLE_DEVICE_NAME_SYSTEM_PROMPT,
@@ -360,8 +394,9 @@ def test_verdict_prompts_list_every_allowed_enum_value() -> None:
     for verdict in ("CONTAINS_PARAMETERS", "DOES_NOT_CONTAIN", "UNKNOWN"):
         assert verdict in HEADER_SYSTEM_PROMPT
     assert "已确认参数表的完整第二逻辑行" in CROSS_REFERENCE_SYSTEM_PROMPT
-    for verdict in ("HAS_REFERENCE", "NO_REFERENCE", "UNKNOWN"):
+    for verdict in ("HAS_REFERENCE", "NO_REFERENCE"):
         assert verdict in CROSS_REFERENCE_SYSTEM_PROMPT
+    assert "UNKNOWN" not in CROSS_REFERENCE_SYSTEM_PROMPT
 
 
 def test_markdown_table_prompts_include_markdown_and_cell_whitelist() -> None:

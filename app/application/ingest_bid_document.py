@@ -150,12 +150,19 @@ class UploadBidDocumentHandler:
         self,
         document: BidDocument,
     ) -> tuple[BidDocumentSectionAnalysis | None, BidDeviceLibraryExtraction | None]:
-        """仅为招标文件依次幂等创建章节任务及其设备库子任务。"""
-        if document.document_type is not BidDocumentType.TENDER_DOCUMENT:
+        """按文档类型幂等创建章节任务或设备参数提取任务。"""
+        if document.document_type is None:
             return None, None
-        section = await self._analysis_repository.create_or_get(document.id)
+        section = (
+            await self._analysis_repository.create_or_get(document.id)
+            if document.document_type is BidDocumentType.TENDER_DOCUMENT
+            else None
+        )
         device_library = (
-            await self._device_library_repository.create_or_get(document.id)
+            await self._device_library_repository.create_or_get(
+                document.id,
+                document.document_type,
+            )
             if self._device_library_repository is not None
             else None
         )

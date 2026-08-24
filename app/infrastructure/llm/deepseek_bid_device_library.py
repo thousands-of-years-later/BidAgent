@@ -24,6 +24,7 @@ from app.agents.bid_device_library_prompts import (
     TABLE_DEVICE_NAME_SYSTEM_PROMPT,
     TABLE_DEVICE_CELL_SYSTEM_PROMPT,
     TABLE_FACT_SYSTEM_PROMPT,
+    DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT,
     build_cross_reference_prompt,
     build_fact_prompt,
     build_header_prompt,
@@ -31,6 +32,7 @@ from app.agents.bid_device_library_prompts import (
     build_table_device_name_prompt,
     build_table_device_cell_prompt,
     build_table_fact_prompt,
+    build_device_parameter_title_prompt,
     serialized_prompt_character_count,
 )
 from app.application.ports.bid_device_library_llm import BidDevicePromptSource
@@ -69,7 +71,7 @@ class BidDevicePromptTooLargeError(ValueError):
 
 
 class DeepSeekBidDeviceLibraryLLM:
-    """招标设备库的六类 DeepSeek JSON Output 操作。"""
+    """招标与设备参数设备库的 DeepSeek JSON Output 适配器。"""
 
     def __init__(
         self,
@@ -116,6 +118,27 @@ class DeepSeekBidDeviceLibraryLLM:
             source_text = expected[item.line_id].text
             if any(name not in source_text for name in item.device_names):
                 raise ValueError("device name must occur in its source line")
+        return output
+
+    async def identify_device_parameter_titles(
+        self,
+        titles: tuple[TenderCandidateLine, ...],
+    ) -> DeviceLineIdentificationOutput:
+        if not titles:
+            raise ValueError("device parameter titles must not be empty")
+        output = await self._request(
+            DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT,
+            build_device_parameter_title_prompt(titles),
+            DeviceLineIdentificationOutput,
+        )
+        expected = {title.line_id: title for title in titles}
+        actual = [item.line_id for item in output.lines]
+        if len(actual) != len(expected) or set(actual) != set(expected):
+            raise ValueError("LLM must return every input title exactly once")
+        for item in output.lines:
+            source_text = expected[item.line_id].text
+            if any(name not in source_text for name in item.device_names):
+                raise ValueError("device name must occur in its source title")
         return output
 
     async def extract_segment_facts(

@@ -10,6 +10,7 @@ from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.application.ports.bid_device_library_repository import TenderDeviceBundle
+from app.domain.bid_document import BidDocumentType
 from app.domain.bid_device_library import (
     BidDeviceExtractionPath,
     BidDeviceFactKind,
@@ -85,7 +86,10 @@ async def _scenario() -> None:
 
         async with sessions() as session:
             repository = SqlAlchemyBidDeviceLibraryRepository(session, now=lambda: now)
-            created = await repository.create_or_get(document_id)
+            created = await repository.create_or_get(
+                document_id,
+                BidDocumentType.TENDER_DOCUMENT,
+            )
             assert created.status is BidDeviceLibraryStatus.WAITING_FOR_SECTION
 
         async with sessions() as session:
@@ -93,6 +97,7 @@ async def _scenario() -> None:
             claimed = await repository.claim_next(
                 "worker-a",
                 now + timedelta(minutes=10),
+                BidDocumentType.TENDER_DOCUMENT,
             )
             assert claimed is not None
             assert claimed.generation > created.generation

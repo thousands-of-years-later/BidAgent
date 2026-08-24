@@ -44,6 +44,9 @@ from app.domain.bid_document import BidDocumentType
 
 BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE = "文件上传成功，已按用户指定类型保存。"
 BID_DOCUMENT_UPLOAD_QUEUED_MESSAGE = "文件上传成功，招标文件章节分析已排队。"
+BID_DEVICE_PARAMETER_UPLOAD_QUEUED_MESSAGE = (
+    "文件上传成功，设备参数解析与设备信息提取已排队。"
+)
 
 router = APIRouter(prefix="/bid-documents", tags=["Bid documents"])
 
@@ -91,7 +94,7 @@ async def upload_bid_document(
         Depends(get_upload_bid_document_handler),
     ],
 ) -> JSONResponse:
-    """保存投标输入源文件，并为招标文件原子创建后台章节任务。"""
+    """保存投标输入源文件，并按类型原子创建后台设备提取任务。"""
     result = await handler.execute(
         UploadBidDocumentCommand(file=file, document_type=document_type)
     )
@@ -103,7 +106,13 @@ async def upload_bid_document(
         (
             BID_DOCUMENT_UPLOAD_QUEUED_MESSAGE
             if result.section_analysis is not None
-            else BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE
+            else (
+                BID_DEVICE_PARAMETER_UPLOAD_QUEUED_MESSAGE
+                if result.document.document_type
+                is BidDocumentType.DEVICE_PARAMETER_DOCUMENT
+                and result.device_library_analysis is not None
+                else BID_DOCUMENT_UPLOAD_SUCCESS_MESSAGE
+            )
         ),
         result.section_analysis,
         result.device_library_analysis,
@@ -150,7 +159,7 @@ async def retry_bid_document_section_analysis(
 @router.get(
     "/{document_id}/device-library",
     response_model=BidDeviceLibraryResponse,
-    summary="Get tender medical device library",
+    summary="Get extracted medical device library for a bid input document",
 )
 async def get_bid_device_library(
     document_id: UUID,
@@ -177,7 +186,7 @@ async def get_bid_device_library(
 @router.get(
     "/{document_id}/device-library/devices/{device_id}/facts",
     response_model=TenderDeviceFactPageResponse,
-    summary="Get source-faithful medical device facts",
+    summary="Get source-faithful medical device facts from a bid input document",
 )
 async def get_bid_device_facts(
     document_id: UUID,
