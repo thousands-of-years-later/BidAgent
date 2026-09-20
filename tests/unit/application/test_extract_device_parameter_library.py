@@ -11,7 +11,16 @@ from app.agents.bid_device_library_output_schemas import (
     DeviceLineResult,
     SegmentFactExtractionOutput,
 )
+from app.agents.bid_device_library_prompts import (
+    FACT_SYSTEM_PROMPT,
+    build_fact_prompt,
+    serialized_prompt_character_count,
+)
 from app.application.extract_bid_device_library import BidDeviceLibraryExecutionError
+from app.application.ports.bid_device_library_llm import (
+    BidDeviceLLMOutputTruncatedError,
+    BidDevicePromptSource,
+)
 from app.application.extract_device_parameter_library import (
     REVIEW_MULTIPLE_DEVICES_IN_TITLE,
     RunDeviceParameterLibraryExtractionHandler,
@@ -24,6 +33,7 @@ from app.domain.bid_device_library import (
     BidDeviceLibraryExtraction,
     BidDeviceLibraryFailureStage,
     BidDeviceLibraryStatus,
+    TenderSourceReference,
 )
 from app.domain.document_ir import (
     DocumentBlock,
@@ -241,14 +251,24 @@ class FakeLLM:
         )
 
 
-def _handler(document, library, parser, reader, llm):
+def _handler(
+    document,
+    library,
+    parser,
+    reader,
+    llm,
+    *,
+    fact_batch_max_fields: int = 30,
+    prompt_batch_characters: int = 40_000,
+):
     return RunDeviceParameterLibraryExtractionHandler(
         document_repository=FakeDocumentRepository(),
         library_repository=library,
         parser=parser,
         artifact_reader=reader,
         llm=llm,
-        prompt_batch_characters=40_000,
+        prompt_batch_characters=prompt_batch_characters,
+        fact_batch_max_fields=fact_batch_max_fields,
     )
 
 
@@ -371,3 +391,245 @@ async def test_parser_failure_is_classified_without_calling_llm() -> None:
 
     assert captured.value.stage is BidDeviceLibraryFailureStage.PARSER
     assert captured.value.error_code == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_text_facts_split_at_thirty_candidate_lines() -> None:
+    """31 条候选参数必须按文档顺序拆为 30 + 1，且不切断任一来源行。"""
+    parameter_lines = tuple(f"参数{i}：值{i}" for i in range(31))
+    document = _document(
+        _block("title-1", DocumentBlockType.TITLE, "监护仪"),
+        _block("facts", DocumentBlockType.TEXT, "\n".join(parameter_lines)),
+    )
+    library = FakeLibraryRepository()
+
+    class _BatchingLLM(FakeLLM):
+        async def extract_segment_facts(self, device_name, items):
+            self.text_batches.append((device_name, items))
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=item.text.split("：", maxsplit=1)[0],
+                        value_text=item.text.split("：", maxsplit=1)[1],
+                        source_ids=(item.source_id,),
+                    )
+                    for item in items
+                )
+            )
+
+    llm = _BatchingLLM({"title-1:title": ("监护仪",)})
+    result = await _handler(
+        document,
+        library,
+        FakeParser(document),
+        FakeArtifactReader(document),
+        llm,
+    ).execute(EXTRACTION_ID, worker_id=WORKER_ID, generation=GENERATION)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert [len(items) for _, items in llm.text_batches] == [30, 1]
+    bundle = library.final_payload["devices"][0]
+    assert bundle.device.fact_count == 31
+    assert [fact.key_text for fact in bundle.facts] == [
+        f"参数{i}" for i in range(31)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_serialized_character_limit_can_split_before_field_limit() -> None:
+    """字符上限先达到时应提前刷新批次，且仍保持每条来源文本完整。"""
+    first_text = "参数A：" + "甲" * 80
+    second_text = "参数B：" + "乙" * 80
+    sources = tuple(
+        BidDevicePromptSource(
+            source_id=f"facts:{index}",
+            text=text,
+            source_ref=TenderSourceReference(
+                block_id="facts",
+                source_pointer="/facts",
+                line_index=index,
+            ),
+        )
+        for index, text in enumerate((first_text, second_text))
+    )
+    single_size = serialized_prompt_character_count(
+        FACT_SYSTEM_PROMPT,
+        build_fact_prompt("监护仪", sources[:1]),
+    )
+    double_size = serialized_prompt_character_count(
+        FACT_SYSTEM_PROMPT,
+        build_fact_prompt("监护仪", sources),
+    )
+    assert single_size < double_size
+    document = _document(
+        _block("title-1", DocumentBlockType.TITLE, "监护仪"),
+        _block("facts", DocumentBlockType.TEXT, f"{first_text}\n{second_text}"),
+    )
+    library = FakeLibraryRepository()
+
+    class _CharacterBatchingLLM(FakeLLM):
+        async def extract_segment_facts(self, device_name, items):
+            self.text_batches.append((device_name, items))
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=item.text.split("：", maxsplit=1)[0],
+                        value_text=item.text.split("：", maxsplit=1)[1],
+                        source_ids=(item.source_id,),
+                    )
+                    for item in items
+                )
+            )
+
+    llm = _CharacterBatchingLLM({"title-1:title": ("监护仪",)})
+    result = await _handler(
+        document,
+        library,
+        FakeParser(document),
+        FakeArtifactReader(document),
+        llm,
+        prompt_batch_characters=double_size - 1,
+    ).execute(EXTRACTION_ID, worker_id=WORKER_ID, generation=GENERATION)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert [len(items) for _, items in llm.text_batches] == [1, 1]
+    assert [items[0].text for _, items in llm.text_batches] == [
+        first_text,
+        second_text,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_table_batches_repeat_header_without_consuming_field_quota_and_deduplicate() -> None:
+    """表头可跨批重复，但 31 条数据行仍拆成 30 + 1，重复表头事实只入库一次。"""
+    rows = ["参数 | 要求", *(f"参数{i} | 值{i}" for i in range(31))]
+    document = _document(
+        _block("title-1", DocumentBlockType.TITLE, "监护仪"),
+        _block("table-1", DocumentBlockType.TABLE, "\n".join(rows)),
+    )
+    library = FakeLibraryRepository()
+
+    class _TableBatchingLLM(FakeLLM):
+        async def extract_table_facts(self, device_name, grid):
+            self.table_grids.append((device_name, grid))
+            header = grid.rows[0]
+            return SegmentFactExtractionOutput(
+                facts=(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=header[0].text,
+                        value_text=header[1].text,
+                        source_ids=(header[0].cell_id, header[1].cell_id),
+                    ),
+                )
+            )
+
+    llm = _TableBatchingLLM({"title-1:title": ("监护仪",)})
+    result = await _handler(
+        document,
+        library,
+        FakeParser(document),
+        FakeArtifactReader(document),
+        llm,
+    ).execute(EXTRACTION_ID, worker_id=WORKER_ID, generation=GENERATION)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert [len(grid.rows) - 1 for _, grid in llm.table_grids] == [30, 1]
+    assert all(grid.rows[0][0].text == "参数" for _, grid in llm.table_grids)
+    bundle = library.final_payload["devices"][0]
+    assert bundle.device.fact_count == 1
+    assert [(fact.key_text, fact.value_text) for fact in bundle.facts] == [
+        ("参数", "要求")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_table_output_truncation_is_bisected_by_complete_rows() -> None:
+    """独立参数文件也应把长度截断批次二分，并保留表头与原始行顺序。"""
+    rows = ["参数 | 要求", *(f"参数{i} | 值{i}" for i in range(4))]
+    document = _document(
+        _block("title-1", DocumentBlockType.TITLE, "监护仪"),
+        _block("table-1", DocumentBlockType.TABLE, "\n".join(rows)),
+    )
+    library = FakeLibraryRepository()
+    requested_data_rows: list[int] = []
+
+    class _TruncatedTableLLM(FakeLLM):
+        async def extract_table_facts(self, device_name, grid):
+            requested_data_rows.append(len(grid.rows) - 1)
+            if len(grid.rows) - 1 > 2:
+                raise BidDeviceLLMOutputTruncatedError(
+                    "LLM JSON output was truncated"
+                )
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=row[0].text,
+                        value_text=row[1].text,
+                        source_ids=(row[0].cell_id, row[1].cell_id),
+                    )
+                    for row in grid.rows[1:]
+                )
+            )
+
+    llm = _TruncatedTableLLM({"title-1:title": ("监护仪",)})
+    result = await _handler(
+        document,
+        library,
+        FakeParser(document),
+        FakeArtifactReader(document),
+        llm,
+    ).execute(EXTRACTION_ID, worker_id=WORKER_ID, generation=GENERATION)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_data_rows == [4, 2, 2]
+    bundle = library.final_payload["devices"][0]
+    assert [fact.key_text for fact in bundle.facts] == [f"参数{i}" for i in range(4)]
+
+
+@pytest.mark.asyncio
+async def test_irreducible_text_output_truncation_requires_review() -> None:
+    """单个来源行仍被截断时停止细分，不写入残缺设备。"""
+    document = _document(
+        _block("title-1", DocumentBlockType.TITLE, "监护仪"),
+        _block("fact", DocumentBlockType.TEXT, "用途：临床监护"),
+    )
+    library = FakeLibraryRepository()
+    request_count = 0
+
+    class _AlwaysTruncatedLLM(FakeLLM):
+        async def extract_segment_facts(self, device_name, items):
+            nonlocal request_count
+            request_count += 1
+            raise BidDeviceLLMOutputTruncatedError(
+                "LLM JSON output was truncated"
+            )
+
+    result = await _handler(
+        document,
+        library,
+        FakeParser(document),
+        FakeArtifactReader(document),
+        _AlwaysTruncatedLLM({"title-1:title": ("监护仪",)}),
+    ).execute(EXTRACTION_ID, worker_id=WORKER_ID, generation=GENERATION)
+
+    assert request_count == 1
+    assert result.status is BidDeviceLibraryStatus.NEEDS_HUMAN_REVIEW
+    assert "FACT_OUTPUT_TRUNCATED" in result.review_issues
+    assert library.final_payload["devices"] == ()
+
+
+def test_handler_rejects_non_positive_fact_batch_limit() -> None:
+    document = _document()
+    with pytest.raises(ValueError, match="fact batch field limit must be positive"):
+        _handler(
+            document,
+            FakeLibraryRepository(),
+            FakeParser(document),
+            FakeArtifactReader(document),
+            FakeLLM({}),
+            fact_batch_max_fields=0,
+        )

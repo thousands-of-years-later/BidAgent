@@ -19,6 +19,13 @@ class DocumentBlockType(StrEnum):
     OTHER = "OTHER"
 
 
+class TableLayoutKind(StrEnum):
+    """表格文字网格能否完整表达原始单元格的对应关系。"""
+
+    SIMPLE = "SIMPLE"
+    COMPLEX = "COMPLEX"
+
+
 class DocumentPaginationKind(StrEnum):
     """文档位置是否可以可靠映射到实际渲染物理页。"""
 
@@ -63,6 +70,8 @@ class DocumentBlock(BaseModel):
     level: int | None = None
     bbox: tuple[float, float, float, float] | None = None
     target_bookmark: str | None = None
+    # 旧版 DocumentIR 没有该字段；None 表示尚未检查原始表格结构。
+    table_layout: TableLayoutKind | None = None
     source: DocumentBlockSource
 
 

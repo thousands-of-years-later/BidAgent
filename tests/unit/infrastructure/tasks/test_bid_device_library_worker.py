@@ -92,11 +92,16 @@ async def test_worker_passes_owner_and_generation_to_handler(monkeypatch) -> Non
     repository = _Repository()
     executed = []
     vision = object()
+    preparer = object()
     injected_vision = []
+    injected_preparers = []
+    injected_fact_limits = []
 
     class _Handler:
         def __init__(self, **kwargs):
             injected_vision.append(kwargs["vision"])
+            injected_preparers.append(kwargs["visual_image_preparer"])
+            injected_fact_limits.append(kwargs["fact_batch_max_fields"])
 
         async def execute(self, extraction_id, *, worker_id, generation):
             executed.append((extraction_id, worker_id, generation))
@@ -109,9 +114,11 @@ async def test_worker_passes_owner_and_generation_to_handler(monkeypatch) -> Non
         typography_extractor=object(),
         llm=object(),
         vision=vision,
+        visual_image_preparer=preparer,
         poll_interval_seconds=0,
         lease_seconds=60,
         heartbeat_seconds=30,
+        fact_batch_max_fields=17,
         worker_id="worker-test",
         now=lambda: NOW,
     )
@@ -119,7 +126,24 @@ async def test_worker_passes_owner_and_generation_to_handler(monkeypatch) -> Non
     assert await worker.run_once() is True
     assert executed == [(repository.item.id, "worker-test", 3)]
     assert injected_vision == [vision]
+    assert injected_preparers == [preparer]
+    assert injected_fact_limits == [17]
     assert repository.claimed_document_types == [BidDocumentType.TENDER_DOCUMENT]
+
+
+def test_worker_rejects_non_positive_fact_batch_limit() -> None:
+    with pytest.raises(ValueError, match="fact batch field limit must be positive"):
+        worker_module.BidDeviceLibraryWorker(
+            session_factory=_SessionFactory(),
+            artifact_reader=object(),
+            typography_extractor=object(),
+            llm=object(),
+            vision=object(),
+            poll_interval_seconds=0,
+            lease_seconds=60,
+            heartbeat_seconds=30,
+            fact_batch_max_fields=0,
+        )
 
 
 @pytest.mark.asyncio

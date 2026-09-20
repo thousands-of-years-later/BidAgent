@@ -18,6 +18,19 @@ from app.infrastructure.db.models.bid_device_library import (
     TenderDeviceFactModel,
     TenderDeviceModel,
 )
+from app.infrastructure.db.models.bid_device_category_classification import (
+    BidDeviceCategoryClassificationAnalysisModel,
+    BidDeviceCategoryClassificationRunModel,
+    BidDeviceCategoryHumanReviewModel,
+)
+from app.infrastructure.db.models.bid_device_product_compliance import (
+    BidDeviceProductComplianceAnalysisModel,
+    BidDeviceProductComplianceReviewModel,
+    BidDeviceProductComplianceRunModel,
+    BidDeviceProductComplianceStepModel,
+    BidDeviceProductRequirementResultModel,
+    BidDeviceProductTaskModel,
+)
 from app.infrastructure.db.models.category_profile import (
     ProductCategoryBoundaryModel,
     ProductCategoryFeatureModel,

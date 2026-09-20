@@ -55,6 +55,29 @@ from app.shared.constants import (
     DEFAULT_PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS,
     DEFAULT_PRODUCT_CATEGORY_WORKER_LEASE_SECONDS,
     DEFAULT_PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_BID_DEVICE_CATEGORY_AUDIENCE_WEIGHT,
+    DEFAULT_BID_DEVICE_CATEGORY_AMBIGUITY_MARGIN,
+    DEFAULT_BID_DEVICE_CATEGORY_FUNCTION_WEIGHT,
+    DEFAULT_BID_DEVICE_CATEGORY_MAX_OUTPUT_TOKENS,
+    DEFAULT_BID_DEVICE_CATEGORY_PURPOSE_WEIGHT,
+    DEFAULT_BID_DEVICE_CATEGORY_SCENARIO_WEIGHT,
+    DEFAULT_BID_DEVICE_CATEGORY_SCORE_THRESHOLD,
+    DEFAULT_BID_DEVICE_CATEGORY_TECHNOLOGY_WEIGHT,
+    DEFAULT_BID_DEVICE_CATEGORY_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_BID_DEVICE_CATEGORY_WORKER_LEASE_SECONDS,
+    DEFAULT_BID_DEVICE_CATEGORY_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_PRODUCT_COMPLIANCE_AGENT_MAX_SEARCHES,
+    DEFAULT_PRODUCT_COMPLIANCE_AGENT_MAX_STEPS,
+    DEFAULT_PRODUCT_COMPLIANCE_MAX_OUTPUT_TOKENS,
+    DEFAULT_PRODUCT_COMPLIANCE_RETRIEVAL_TOP_K,
+    DEFAULT_PRODUCT_COMPLIANCE_VECTOR_MIN_SIMILARITY,
+    DEFAULT_PRODUCT_COMPLIANCE_WORKER_HEARTBEAT_SECONDS,
+    DEFAULT_PRODUCT_COMPLIANCE_WORKER_LEASE_SECONDS,
+    DEFAULT_PRODUCT_COMPLIANCE_WORKER_POLL_INTERVAL_SECONDS,
+    DEFAULT_MCP_UNITS_MAX_RETRIES,
+    DEFAULT_MCP_UNITS_RETRY_BACKOFF_SECONDS,
+    DEFAULT_MCP_UNITS_TIMEOUT_SECONDS,
+    MAX_PRODUCT_COMPLIANCE_AGENT_SEARCHES,
     DEFAULT_RERANK_MAX_RETRIES,
     DEFAULT_RERANK_RETRY_BACKOFF_SECONDS,
     DEFAULT_RERANK_TIMEOUT_SECONDS,
@@ -87,6 +110,7 @@ from app.shared.constants import (
     DEFAULT_BID_DEVICE_MAX_ARTIFACT_BYTES,
     DEFAULT_BID_DEVICE_MAX_OUTPUT_TOKENS,
     DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+    DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
     DEFAULT_BID_DEVICE_SPOOLED_MEMORY_BYTES,
     DEFAULT_BID_DEVICE_WORKER_HEARTBEAT_SECONDS,
     DEFAULT_BID_DEVICE_WORKER_LEASE_SECONDS,
@@ -99,6 +123,9 @@ from app.shared.constants import (
     DEFAULT_VISION_RENDER_DPI,
     DEFAULT_VISION_RETRY_BACKOFF_SECONDS,
     DEFAULT_VISION_TIMEOUT_SECONDS,
+    DEFAULT_DOCX_TABLE_CONVERTER_EXECUTABLE,
+    DEFAULT_DOCX_TABLE_CONVERSION_TIMEOUT_SECONDS,
+    DEFAULT_DOCX_TABLE_PDF_MAX_BYTES,
     DEFAULT_PRODUCT_CHUNK_TOKENIZER_PATH,
     MAX_EMBEDDING_BATCH_SIZE,
     SUPPORTED_EMBEDDING_DIMENSIONS,
@@ -417,6 +444,133 @@ class Settings(BaseSettings):
     product_category_worker_poll_interval_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_POLL_INTERVAL_SECONDS", ge=0)
     product_category_worker_lease_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_LEASE_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_LEASE_SECONDS", gt=0)
     product_category_worker_heartbeat_seconds: float = Field(default=DEFAULT_PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS, validation_alias="PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS", gt=0)
+    bid_device_category_function_weight: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_FUNCTION_WEIGHT,
+        validation_alias="BID_DEVICE_CATEGORY_FUNCTION_WEIGHT",
+        gt=0,
+        le=1,
+    )
+    bid_device_category_purpose_weight: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_PURPOSE_WEIGHT,
+        validation_alias="BID_DEVICE_CATEGORY_PURPOSE_WEIGHT",
+        gt=0,
+        le=1,
+    )
+    bid_device_category_scenario_weight: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_SCENARIO_WEIGHT,
+        validation_alias="BID_DEVICE_CATEGORY_SCENARIO_WEIGHT",
+        gt=0,
+        le=1,
+    )
+    bid_device_category_audience_weight: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_AUDIENCE_WEIGHT,
+        validation_alias="BID_DEVICE_CATEGORY_AUDIENCE_WEIGHT",
+        gt=0,
+        le=1,
+    )
+    bid_device_category_technology_weight: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_TECHNOLOGY_WEIGHT,
+        validation_alias="BID_DEVICE_CATEGORY_TECHNOLOGY_WEIGHT",
+        gt=0,
+        le=1,
+    )
+    bid_device_category_score_threshold: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_SCORE_THRESHOLD,
+        validation_alias="BID_DEVICE_CATEGORY_SCORE_THRESHOLD",
+        ge=-1,
+        le=1,
+    )
+    bid_device_category_ambiguity_margin: Decimal = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_AMBIGUITY_MARGIN,
+        validation_alias="BID_DEVICE_CATEGORY_AMBIGUITY_MARGIN",
+        ge=0,
+        le=2,
+    )
+    bid_device_category_max_output_tokens: int = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_MAX_OUTPUT_TOKENS,
+        validation_alias="BID_DEVICE_CATEGORY_MAX_OUTPUT_TOKENS",
+        gt=0,
+    )
+    bid_device_category_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="BID_DEVICE_CATEGORY_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    bid_device_category_worker_lease_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_WORKER_LEASE_SECONDS,
+        validation_alias="BID_DEVICE_CATEGORY_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    bid_device_category_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_BID_DEVICE_CATEGORY_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="BID_DEVICE_CATEGORY_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
+    product_compliance_agent_max_steps: int = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_AGENT_MAX_STEPS,
+        validation_alias="PRODUCT_COMPLIANCE_AGENT_MAX_STEPS",
+        gt=0,
+    )
+    product_compliance_agent_max_searches: int = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_AGENT_MAX_SEARCHES,
+        validation_alias="PRODUCT_COMPLIANCE_AGENT_MAX_SEARCHES",
+        ge=0,
+        le=MAX_PRODUCT_COMPLIANCE_AGENT_SEARCHES,
+    )
+    product_compliance_max_output_tokens: int = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_MAX_OUTPUT_TOKENS,
+        validation_alias="PRODUCT_COMPLIANCE_MAX_OUTPUT_TOKENS",
+        gt=0,
+    )
+    product_compliance_retrieval_top_k: int = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_RETRIEVAL_TOP_K,
+        validation_alias="PRODUCT_COMPLIANCE_RETRIEVAL_TOP_K",
+        gt=0,
+    )
+    product_compliance_vector_min_similarity: float = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_VECTOR_MIN_SIMILARITY,
+        validation_alias="PRODUCT_COMPLIANCE_VECTOR_MIN_SIMILARITY",
+        ge=-1,
+        le=1,
+    )
+    product_compliance_worker_poll_interval_seconds: float = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_WORKER_POLL_INTERVAL_SECONDS,
+        validation_alias="PRODUCT_COMPLIANCE_WORKER_POLL_INTERVAL_SECONDS",
+        ge=0,
+    )
+    product_compliance_worker_lease_seconds: float = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_WORKER_LEASE_SECONDS,
+        validation_alias="PRODUCT_COMPLIANCE_WORKER_LEASE_SECONDS",
+        gt=0,
+    )
+    product_compliance_worker_heartbeat_seconds: float = Field(
+        default=DEFAULT_PRODUCT_COMPLIANCE_WORKER_HEARTBEAT_SECONDS,
+        validation_alias="PRODUCT_COMPLIANCE_WORKER_HEARTBEAT_SECONDS",
+        gt=0,
+    )
+    mcp_units_url: HttpUrl | None = Field(
+        default=None,
+        validation_alias="MCP_UNITS_URL",
+    )
+    mcp_units_token: SecretStr | None = Field(
+        default=None,
+        validation_alias="MCP_UNITS_TOKEN",
+    )
+    mcp_units_timeout_seconds: float = Field(
+        default=DEFAULT_MCP_UNITS_TIMEOUT_SECONDS,
+        validation_alias="MCP_UNITS_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    mcp_units_max_retries: int = Field(
+        default=DEFAULT_MCP_UNITS_MAX_RETRIES,
+        validation_alias="MCP_UNITS_MAX_RETRIES",
+        ge=0,
+    )
+    mcp_units_retry_backoff_seconds: float = Field(
+        default=DEFAULT_MCP_UNITS_RETRY_BACKOFF_SECONDS,
+        validation_alias="MCP_UNITS_RETRY_BACKOFF_SECONDS",
+        ge=0,
+    )
     scope_worker_poll_interval_seconds: float = Field(
         default=DEFAULT_SCOPE_WORKER_POLL_INTERVAL_SECONDS,
         validation_alias="SCOPE_WORKER_POLL_INTERVAL_SECONDS",
@@ -475,6 +629,11 @@ class Settings(BaseSettings):
     bid_device_prompt_batch_characters: int = Field(
         default=DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
         validation_alias="BID_DEVICE_PROMPT_BATCH_CHARACTERS",
+        gt=0,
+    )
+    bid_device_fact_batch_max_fields: int = Field(
+        default=DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
+        validation_alias="BID_DEVICE_FACT_BATCH_MAX_FIELDS",
         gt=0,
     )
     bid_device_max_output_tokens: int = Field(
@@ -539,6 +698,21 @@ class Settings(BaseSettings):
     vision_render_dpi: int = Field(
         default=DEFAULT_VISION_RENDER_DPI,
         validation_alias="VISION_RENDER_DPI",
+        gt=0,
+    )
+    docx_table_converter_executable: str = Field(
+        default=DEFAULT_DOCX_TABLE_CONVERTER_EXECUTABLE,
+        validation_alias="DOCX_TABLE_CONVERTER_EXECUTABLE",
+        min_length=1,
+    )
+    docx_table_conversion_timeout_seconds: float = Field(
+        default=DEFAULT_DOCX_TABLE_CONVERSION_TIMEOUT_SECONDS,
+        validation_alias="DOCX_TABLE_CONVERSION_TIMEOUT_SECONDS",
+        gt=0,
+    )
+    docx_table_pdf_max_bytes: int = Field(
+        default=DEFAULT_DOCX_TABLE_PDF_MAX_BYTES,
+        validation_alias="DOCX_TABLE_PDF_MAX_BYTES",
         gt=0,
     )
     model_scope_spooled_memory_bytes: int = Field(
@@ -627,6 +801,36 @@ class Settings(BaseSettings):
             raise ValueError("PRODUCT_CATEGORY_RAG_RERANK_TOP_N must not exceed retrieval top-k")
         if self.product_category_worker_heartbeat_seconds >= self.product_category_worker_lease_seconds:
             raise ValueError("PRODUCT_CATEGORY_WORKER_HEARTBEAT_SECONDS must be less than lease seconds")
+        bid_device_category_weights = (
+            self.bid_device_category_function_weight,
+            self.bid_device_category_purpose_weight,
+            self.bid_device_category_scenario_weight,
+            self.bid_device_category_audience_weight,
+            self.bid_device_category_technology_weight,
+        )
+        if sum(bid_device_category_weights, Decimal("0")) != Decimal("1"):
+            raise ValueError("BID_DEVICE_CATEGORY_*_WEIGHT values must sum to one")
+        if (
+            self.bid_device_category_worker_heartbeat_seconds
+            >= self.bid_device_category_worker_lease_seconds
+        ):
+            raise ValueError(
+                "BID_DEVICE_CATEGORY_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
+        if (
+            self.product_compliance_worker_heartbeat_seconds
+            >= self.product_compliance_worker_lease_seconds
+        ):
+            raise ValueError(
+                "PRODUCT_COMPLIANCE_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"
+            )
+        if self.mcp_units_url is None and self.mcp_units_token is not None:
+            raise ValueError("MCP_UNITS_TOKEN requires MCP_UNITS_URL")
+        if (
+            self.mcp_units_token is not None
+            and not self.mcp_units_token.get_secret_value().strip()
+        ):
+            raise ValueError("MCP_UNITS_TOKEN must not be blank")
         if self.bid_section_worker_heartbeat_seconds >= self.bid_section_worker_lease_seconds:
             raise ValueError(
                 "BID_SECTION_WORKER_HEARTBEAT_SECONDS must be less than lease seconds"

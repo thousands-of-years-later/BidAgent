@@ -33,6 +33,9 @@ from app.infrastructure.db.models.product import (
     ProductSemanticTextModel,
     ProductSpecificationModel,
 )
+from app.infrastructure.db.repositories.bid_device_product_compliance_repository import (
+    mark_product_compliance_stale_for_categories_locked,
+)
 from app.domain.product_profile import ProductProfileStatus
 from app.infrastructure.db.models.product_profile import (
     ProductProfileEmbeddingModel,
@@ -177,6 +180,11 @@ class SqlAlchemyProductRepository:
                         "Knowledge products must match persisted document products exactly"
                     )
                 knowledge_by_id = {item.product_id: item for item in knowledge}
+                previous_category_ids = {
+                    product.category_id
+                    for product in products
+                    if product.category_id is not None
+                }
                 for product in products:
                     data = knowledge_by_id[product.id]
                     await self._replace_semantic_texts_locked(
@@ -189,6 +197,11 @@ class SqlAlchemyProductRepository:
                         data.specifications,
                         timestamp,
                     )
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    previous_category_ids,
+                    timestamp,
+                )
                 await self._session.flush()
         except SQLAlchemyError as error:
             raise PersistenceError("Document product knowledge replacement failed") from error
@@ -205,9 +218,15 @@ class SqlAlchemyProductRepository:
         try:
             async with self._session.begin():
                 product = await self._get_locked_product(product_id)
+                previous_category_id = product.category_id
                 persisted = await self._replace_semantic_texts_locked(
                     product,
                     ordered,
+                    timestamp,
+                )
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    {previous_category_id} if previous_category_id is not None else set(),
                     timestamp,
                 )
                 await self._session.flush()
@@ -247,6 +266,11 @@ class SqlAlchemyProductRepository:
                 persisted = await self._replace_specifications_locked(
                     product,
                     specifications,
+                    timestamp,
+                )
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    {product.category_id} if product.category_id is not None else set(),
                     timestamp,
                 )
                 await self._session.flush()

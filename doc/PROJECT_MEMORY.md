@@ -1,16 +1,9 @@
 # BidAgent 项目记忆
-本文档是当前仓库已经实现并达成一致的长期设计基线。后续修改业务规则、公共契约、数据库结构、对象键或异步流程时，必须同步更新本文档。本文档只把代码和迁移中已经存在的能力标记为“已实现”；未来设想必须明确标记为“未实现”。
 
 ## 2. 核心业务原则
 
 1. 公司拥有数百个最小子产品；每个子产品只属于一个产品线或分类标签。
 2. 一份产品说明书可能覆盖多个具体型号；标签和产品线只用于缩小检索范围，不能代替具体型号事实。
-3. 产品范围结论只有 SINGLE、MULTIPLE、UNKNOWN。缺少证据或证据冲突时必须保留 UNKNOWN，不能猜测为通过或失败。
-4. MinerU、LLM、MinIO、数据库或响应契约异常属于任务 FAILED，不属于业务 UNKNOWN。
-5. MULTIPLE 的第一阶段产品型号列表是第二阶段不可扩充的完整白名单。
-6. 原始 DocumentIR v2.0 永不被逐块鉴别结果覆盖；第二阶段只生成独立派生产物。
-7. 所有结论必须保留来源块、分析步骤或对象键，保证能够回溯到原始文档。
-8. 日志、错误码和数据库失败记录不得包含密钥、Prompt、上游原始响应或敏感文档正文。
 
 ### 3 外部资源职责
 
@@ -18,7 +11,6 @@
 - MinIO：保存原始 PDF/DOCX、MinerU JSON、DocumentIR 和逐块型号范围派生 JSON。
 - MinerU 官方精准解析 API v4：远程 `pipeline` 仅解析 PDF；DOCX 不调用
   MinerU Office 后端，本项目不下载或挂载 MinerU 模型。
-- DeepSeek：执行第一阶段范围判断和第二阶段正文范围判断；标题型号由程序确定性匹配提取，不调用 LLM。
 - Elasticsearch：保存和检索类别向量值；PostgreSQL 不保存向量列，也不执行向量距离查询。
 
 ## 4. 核心领域契约
@@ -31,24 +23,6 @@
 - DocumentIR 当前 schema_version 为 2.0。
 - DocumentIR 块保留稳定 block_id、块类型、文本、标题级别、可用时的页码和 bbox，以及 PDF JSON Pointer 或 DOCX OOXML 路径/书签来源。
 
-### 4.2 第一阶段产品范围
-
-- ProductScopeDecision：SINGLE、MULTIPLE、UNKNOWN。
-- ProductScopeAnalysisStatus：QUEUED、TITLE_ANALYZING、PARSING、页面/结构窗口分析状态、NEEDS_HUMAN_REVIEW、COMPLETED、FAILED。
-- ProductScopeAnalysisStage：DOCUMENT_TITLE、前 10/20 页、前 10/20/30 个结构单元、HUMAN_REVIEW。
-- SINGLE 必须且只能包含一个产品身份。
-- MULTIPLE 必须包含至少两个去重后的具体型号。
-- UNKNOWN 完成机器流程后进入 NEEDS_HUMAN_REVIEW。
-
-### 4.3 第二阶段逐块型号范围
-
-- ProductModelScopeAnalysisStatus：QUEUED、ANALYZING、COMPLETED、FAILED。
-- ScopedDocumentIR 保存型号白名单、原始 DocumentIR 版本、页面映射和派生块。
-- ScopedDocumentBlock 的 applicable_models 必须非空、去重并全部属于白名单。
-- source_block_ids 和来源引用记录跨段聚合、拆分和替换的证据链。
-- 标题型号由程序用与正文相同的确定性匹配提取：命中白名单型号就声明该范围，未命中则继承父级；标题不再调用 LLM。
-- 正文 LLM 输出只能是 NEED_MORE 或 COMPLETE；COMPLETE 再分为 INHERITED 和 MODEL_FACT 片段。
-
 ### 4.4 类别画像
 
 - CategoryStatus：DRAFT、ACTIVE、INACTIVE。
@@ -56,7 +30,6 @@
 - CategoryFeatureType：用途、适用场景、适用对象、功能、核心技术。
 - CategoryVectorType：用途、适用场景、适用对象、功能、核心技术、综合画像。
 - BoundaryStatus：DRAFT、ACTIVE、INACTIVE。
-- 类别文本统一执行 NFKC 与空白折叠；比较和数组去重使用大小写无关键。
 
 ## 5. 端到端流程一：上传与单/多型号判定
 
@@ -106,14 +79,14 @@
 
 ### 6.2 确定性块规则
 
-| 原块类型 | 派生行为 |
-|---|---|
-| INDEX | 删除，不进入派生 JSON |
-| TITLE | 不发送 LLM；用与正文相同的确定性匹配提取标题中的白名单型号，命中则覆盖父范围，否则继承；无父标题时适用全部白名单 |
-| TEXT、LIST | 未命中型号时继承标题范围；命中白名单型号时进入正文 LLM 流程 |
-| TABLE | 不发送 LLM；命中哪些白名单型号就属于哪些型号，否则继承标题范围 |
-| EQUATION、OTHER | 不发送 LLM，直接继承标题范围 |
-| IMAGE、PAGE_NUMBER | 删除，不进入派生 JSON |
+| 原块类型              | 派生行为                                                       |
+| ----------------- | ---------------------------------------------------------- |
+| INDEX             | 删除，不进入派生 JSON                                              |
+| TITLE             | 不发送 LLM；用与正文相同的确定性匹配提取标题中的白名单型号，命中则覆盖父范围，否则继承；无父标题时适用全部白名单 |
+| TEXT、LIST         | 未命中型号时继承标题范围；命中白名单型号时进入正文 LLM 流程                           |
+| TABLE             | 不发送 LLM；命中哪些白名单型号就属于哪些型号，否则继承标题范围                          |
+| EQUATION、OTHER    | 不发送 LLM，直接继承标题范围                                           |
+| IMAGE、PAGE_NUMBER | 删除，不进入派生 JSON                                              |
 
 标题栈按 level 维护，缺失级别按一级处理。子标题显式型号优先于父标题；无标题正文、列表、表格、公式和其他块适用全部白名单型号。
 

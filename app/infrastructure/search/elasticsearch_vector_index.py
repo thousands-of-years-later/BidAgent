@@ -13,14 +13,20 @@ import httpx
 
 from app.domain.category_profile import (
     CategoryProfile,
+    CategorySemanticAspect,
     CategoryVectorType,
     build_category_vector_es_document_id,
+)
+from app.domain.bid_device_category_classification import (
+    BidDeviceCategoryAspectSimilarity,
+    BidDeviceCategoryVectorReference,
 )
 from app.domain.product import ProductSemanticText
 from app.domain.product_profile import ProductSemanticCandidate
 from app.domain.product_category_classification import (
     CategoryAspectSimilarity,
     ClassificationCategoryVectorReference,
+    EXPECTED_CLASSIFICATION_CATEGORY_COUNT,
 )
 from app.domain.product_profile import (
     ProductProfileAspect,
@@ -421,8 +427,9 @@ class ElasticsearchVectorIndex:
                 raise ValueError("category vector metadata contains duplicates")
             by_id[item.document_id] = item
             category_ids.add(item.category_id)
-        if len(category_ids) != 7 or any(
-            len(items) != 7 for items in expected_by_aspect.values()
+        if len(category_ids) != EXPECTED_CLASSIFICATION_CATEGORY_COUNT or any(
+            len(items) != EXPECTED_CLASSIFICATION_CATEGORY_COUNT
+            for items in expected_by_aspect.values()
         ):
             raise ValueError("classification requires a complete five by seven category matrix")
         lines: list[str] = []
@@ -432,7 +439,7 @@ class ElasticsearchVectorIndex:
             lines.append(
                 json.dumps(
                     {
-                        "size": 7,
+                        "size": EXPECTED_CLASSIFICATION_CATEGORY_COUNT,
                         "_source": [
                             "document_id",
                             "category_id",
@@ -448,7 +455,7 @@ class ElasticsearchVectorIndex:
                         "knn": {
                             "field": "embedding",
                             "query_vector": list(normalized_queries[aspect]),
-                            "k": 7,
+                            "k": EXPECTED_CLASSIFICATION_CATEGORY_COUNT,
                             "num_candidates": 70,
                             "filter": {
                                 "bool": {
@@ -534,6 +541,163 @@ class ElasticsearchVectorIndex:
                         category_name=reference.category_name,
                         aspect=aspect,
                         cosine_similarity=raw_cosine,
+                    )
+                )
+        return tuple(parsed)
+
+    async def retrieve_bid_device_category_similarities(
+        self,
+        *,
+        query_vectors: Mapping[CategorySemanticAspect, tuple[float, ...]],
+        expected_vectors: tuple[BidDeviceCategoryVectorReference, ...],
+    ) -> tuple[BidDeviceCategoryAspectSimilarity, ...]:
+        """仅对设备实际存在的方面执行同类型 kNN，并校验七类当前快照。"""
+        aspects = tuple(query_vectors)
+        if not aspects or any(aspect not in CategorySemanticAspect for aspect in aspects):
+            raise ValueError("device category query requires known semantic aspects")
+        normalized_queries: dict[CategorySemanticAspect, tuple[float, ...]] = {}
+        for aspect in aspects:
+            values = _require_finite_embedding(tuple(query_vectors[aspect]))
+            if len(values) != DEFAULT_EMBEDDING_DIMENSION:
+                raise ValueError("device category query vector dimension is invalid")
+            normalized_queries[aspect] = values
+
+        expected_by_aspect: dict[
+            CategorySemanticAspect, dict[str, BidDeviceCategoryVectorReference]
+        ] = {aspect: {} for aspect in aspects}
+        category_ids: set[UUID] = set()
+        for item in expected_vectors:
+            if item.aspect not in expected_by_aspect:
+                raise ValueError("category vector contains an absent device aspect")
+            document_id = build_category_vector_es_document_id(
+                item.category_id,
+                CategoryVectorType(item.aspect.value),
+            )
+            by_id = expected_by_aspect[item.aspect]
+            if document_id in by_id:
+                raise ValueError("category vector metadata contains duplicates")
+            by_id[document_id] = item
+            category_ids.add(item.category_id)
+        category_count = len(category_ids)
+        if category_count != EXPECTED_CLASSIFICATION_CATEGORY_COUNT or any(
+            len(items) != category_count for items in expected_by_aspect.values()
+        ):
+            raise ValueError(
+                "device classification requires a complete sparse-by-seven category matrix"
+            )
+
+        lines: list[str] = []
+        for aspect in aspects:
+            expected = expected_by_aspect[aspect]
+            lines.append("{}")
+            lines.append(
+                json.dumps(
+                    {
+                        "size": category_count,
+                        "_source": [
+                            "document_id",
+                            "category_id",
+                            "category_name",
+                            "vector_type",
+                            "source_hash",
+                            "model_name",
+                            "dimension",
+                            "generation",
+                            "is_active",
+                        ],
+                        "knn": {
+                            "field": "embedding",
+                            "query_vector": list(normalized_queries[aspect]),
+                            "k": category_count,
+                            "num_candidates": category_count
+                            * KNN_CANDIDATE_MULTIPLIER,
+                            "filter": {
+                                "bool": {
+                                    "filter": [
+                                        {"terms": {"document_id": list(expected)}},
+                                        {"term": {"vector_type": aspect.value}},
+                                        {"term": {"is_active": True}},
+                                    ]
+                                }
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        response = await self._request(
+            "POST",
+            f"/{CATEGORY_VECTOR_READ_ALIAS}/_msearch",
+            content=("\n".join(lines) + "\n").encode("utf-8"),
+            headers={"Content-Type": BULK_CONTENT_TYPE},
+        )
+        if not response.is_success:
+            raise VectorIndexResponseError(
+                "Elasticsearch device category msearch failed with status "
+                f"{response.status_code}"
+            )
+        try:
+            responses = response.json()["responses"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise VectorIndexResponseError(
+                "Elasticsearch device category msearch response is invalid"
+            ) from error
+        if not isinstance(responses, list) or len(responses) != len(aspects):
+            raise VectorIndexResponseError(
+                "Elasticsearch device category msearch response count is invalid"
+            )
+
+        parsed: list[BidDeviceCategoryAspectSimilarity] = []
+        for aspect, item_response in zip(aspects, responses, strict=True):
+            try:
+                hits = item_response["hits"]["hits"]
+            except (KeyError, TypeError) as error:
+                raise VectorIndexResponseError(
+                    "Elasticsearch device category kNN hits are invalid"
+                ) from error
+            expected = expected_by_aspect[aspect]
+            if not isinstance(hits, list) or len(hits) != category_count:
+                raise VectorIndexResponseError(
+                    "Elasticsearch device category kNN result is not a complete seven-category set"
+                )
+            seen: set[str] = set()
+            for hit in hits:
+                try:
+                    document_id = hit["_id"]
+                    score = float(hit["_score"])
+                    source = hit["_source"]
+                    reference = expected.get(document_id)
+                    valid = (
+                        reference is not None
+                        and document_id not in seen
+                        and source["document_id"] == document_id
+                        and source["category_id"] == str(reference.category_id)
+                        and source["category_name"] == reference.category_name
+                        and source["vector_type"] == aspect.value
+                        and source["source_hash"] == reference.source_hash
+                        and source["model_name"] == reference.model_name
+                        and source["dimension"] == reference.dimension
+                        and source["generation"] == reference.generation
+                        and source["is_active"] is True
+                    )
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                    reference = None
+                if not valid or reference is None:
+                    raise VectorIndexResponseError(
+                        "Elasticsearch device category kNN hit is stale or invalid"
+                    )
+                seen.add(document_id)
+                parsed.append(
+                    BidDeviceCategoryAspectSimilarity(
+                        category_id=reference.category_id,
+                        category_name=reference.category_name,
+                        aspect=aspect,
+                        cosine_similarity=max(
+                            -1.0,
+                            min(1.0, (2.0 * score) - 1.0),
+                        ),
                     )
                 )
         return tuple(parsed)

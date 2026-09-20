@@ -34,6 +34,9 @@ from app.infrastructure.db.models.bid_device_library import (
 )
 from app.infrastructure.db.models.bid_document_section import BidDocumentSectionAnalysisModel
 from app.infrastructure.db.models.bid_document import BidDocumentModel
+from app.infrastructure.db.repositories.bid_device_category_classification_repository import (
+    ensure_bid_device_category_analysis_locked,
+)
 from app.shared.exceptions import PersistenceError
 
 
@@ -362,6 +365,14 @@ class SqlAlchemyBidDeviceLibraryRepository:
                 # 设备与事实模型没有 ORM relationship，不能依赖 Unit of Work 自行推断
                 # 父子插入顺序；仍在同一事务内先落父表，避免事实外键先于设备执行。
                 await self._session.flush()
+                # 设备与分类任务在同一事务发布，避免形成可见但永远不会分类的设备。
+                for bundle in devices:
+                    await ensure_bid_device_category_analysis_locked(
+                        self._session,
+                        bundle.device.id,
+                        timestamp,
+                        new_id=self._new_id,
+                    )
                 for bundle in devices:
                     for fact in bundle.facts:
                         self._session.add(

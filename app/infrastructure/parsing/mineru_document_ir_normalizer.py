@@ -120,6 +120,8 @@ class MinerUDocumentIRNormalizer:
             if not text and block_type not in {
                 DocumentBlockType.IMAGE,
                 DocumentBlockType.EQUATION,
+                # 视觉表格可能没有可用 OCR 文本；保留原页 bbox 与来源供裁剪或复核。
+                DocumentBlockType.TABLE,
             }:
                 continue
             block = DocumentBlock(

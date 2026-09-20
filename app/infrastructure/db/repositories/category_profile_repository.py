@@ -44,6 +44,9 @@ from app.infrastructure.db.repositories.product_category_classification_reposito
     invalidate_all_product_category_analyses_locked,
     invalidate_boundary_pair_analyses_locked,
 )
+from app.infrastructure.db.repositories.bid_device_category_classification_repository import (
+    invalidate_all_bid_device_category_analyses_locked,
+)
 
 
 CATEGORY_LEVEL_INCREMENT = 1
@@ -149,6 +152,10 @@ class SqlAlchemyCategoryProfileRepository:
                 )
                 await self._session.flush()
                 await invalidate_all_product_category_analyses_locked(
+                    self._session,
+                    timestamp,
+                )
+                await invalidate_all_bid_device_category_analyses_locked(
                     self._session,
                     timestamp,
                 )

@@ -11,6 +11,10 @@ import pytest
 from app.domain.product_category_classification import (
     ClassificationCategoryVectorReference,
 )
+from app.domain.bid_device_category_classification import (
+    BidDeviceCategoryVectorReference,
+)
+from app.domain.category_profile import CategorySemanticAspect
 from app.domain.product_profile import (
     ProductProfileAspect,
     ProductProfileEmbeddingMetadata,
@@ -191,6 +195,73 @@ async def test_category_retrieval_rejects_incomplete_or_stale_hits() -> None:
                 query_vectors={aspect: VECTOR for aspect in ProductProfileAspect},
                 expected_vectors=references,
             )
+
+
+@pytest.mark.asyncio
+async def test_bid_device_category_retrieval_queries_only_present_same_aspects() -> None:
+    present_aspects = (
+        CategorySemanticAspect.功能,
+        CategorySemanticAspect.核心技术,
+    )
+    references = tuple(
+        BidDeviceCategoryVectorReference(
+            category_id=category_id,
+            category_name=f"类别{category_index + 1}",
+            aspect=aspect,
+            source_hash=f"{category_index + 1:x}" * 64,
+            generation=2,
+        )
+        for category_index, category_id in enumerate(CATEGORY_IDS)
+        for aspect in present_aspects
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/{CATEGORY_VECTOR_READ_ALIAS}/_msearch"
+        lines = request.content.decode("utf-8").strip().splitlines()
+        assert len(lines) == 4
+        bodies = [json.loads(lines[index]) for index in range(1, 4, 2)]
+        responses = []
+        for aspect, body in zip(present_aspects, bodies, strict=True):
+            filters = body["knn"]["filter"]["bool"]["filter"]
+            assert {"term": {"vector_type": aspect.value}} in filters
+            hits = []
+            for reference in (
+                item for item in references if item.aspect is aspect
+            ):
+                document_id = (
+                    f"category-vector:{reference.category_id}:{aspect.value}"
+                )
+                hits.append(
+                    {
+                        "_id": document_id,
+                        "_score": 0.9,
+                        "_source": {
+                            "document_id": document_id,
+                            "category_id": str(reference.category_id),
+                            "category_name": reference.category_name,
+                            "vector_type": aspect.value,
+                            "source_hash": reference.source_hash,
+                            "model_name": reference.model_name,
+                            "dimension": reference.dimension,
+                            "generation": reference.generation,
+                            "is_active": True,
+                        },
+                    }
+                )
+            responses.append({"hits": {"hits": hits}})
+        return httpx.Response(200, json={"responses": responses}, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        index = ElasticsearchVectorIndex(
+            base_url="http://elasticsearch.test", client=client, max_retries=0
+        )
+        similarities = await index.retrieve_bid_device_category_similarities(
+            query_vectors={aspect: VECTOR for aspect in present_aspects},
+            expected_vectors=references,
+        )
+
+    assert len(similarities) == 14
+    assert {item.aspect for item in similarities} == set(present_aspects)
 
 
 @pytest.mark.asyncio

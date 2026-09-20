@@ -19,6 +19,10 @@ from app.business.bid_parsing.tender_device_library import (
 from app.domain.bid_device_library import TenderSourceReference
 
 
+class BidDeviceLLMOutputTruncatedError(ValueError):
+    """模型因输出额度耗尽而截断 JSON；调用方可缩小事实批次后继续。"""
+
+
 @dataclass(frozen=True, slots=True)
 class BidDevicePromptSource:
     source_id: str

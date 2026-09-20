@@ -90,10 +90,11 @@ def test_worker_build_requires_text_and_mineru_but_not_vision_configuration() ->
 async def test_worker_claims_only_parameter_documents_and_passes_fence(monkeypatch) -> None:
     repository = _Repository()
     executed = []
+    injected_fact_limits = []
 
     class _Handler:
         def __init__(self, **kwargs):
-            pass
+            injected_fact_limits.append(kwargs["fact_batch_max_fields"])
 
         async def execute(self, extraction_id, *, worker_id, generation):
             executed.append((extraction_id, worker_id, generation))
@@ -116,15 +117,31 @@ async def test_worker_claims_only_parameter_documents_and_passes_fence(monkeypat
         poll_interval_seconds=0,
         lease_seconds=60,
         heartbeat_seconds=30,
+        fact_batch_max_fields=19,
         worker_id="parameter-worker-test",
         now=lambda: NOW,
     )
 
     assert await worker.run_once() is True
     assert executed == [(repository.item.id, "parameter-worker-test", 3)]
+    assert injected_fact_limits == [19]
     assert repository.claimed_document_types == [
         BidDocumentType.DEVICE_PARAMETER_DOCUMENT
     ]
+
+
+def test_worker_rejects_non_positive_fact_batch_limit() -> None:
+    with pytest.raises(ValueError, match="fact batch field limit must be positive"):
+        worker_module.DeviceParameterLibraryWorker(
+            session_factory=_SessionFactory(),
+            parser=object(),
+            artifact_reader=object(),
+            llm=object(),
+            poll_interval_seconds=0,
+            lease_seconds=60,
+            heartbeat_seconds=30,
+            fact_batch_max_fields=-1,
+        )
 
 
 @pytest.mark.asyncio

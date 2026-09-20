@@ -41,7 +41,10 @@ from app.infrastructure.storage.bid_document_artifact_reader import (
 )
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
 from app.shared.config import Settings, get_settings
-from app.shared.constants import DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS
+from app.shared.constants import (
+    DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
+    DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+)
 from app.shared.exceptions import PersistenceError
 
 
@@ -63,6 +66,7 @@ class DeviceParameterLibraryWorker:
         lease_seconds: float,
         heartbeat_seconds: float,
         prompt_batch_characters: int = DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+        fact_batch_max_fields: int = DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
         worker_id: str | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -70,6 +74,8 @@ class DeviceParameterLibraryWorker:
             raise ValueError("heartbeat must be shorter than lease")
         if prompt_batch_characters <= 0:
             raise ValueError("prompt batch character limit must be positive")
+        if fact_batch_max_fields <= 0:
+            raise ValueError("fact batch field limit must be positive")
         self._session_factory = session_factory
         self._parser = parser
         self._artifact_reader = artifact_reader
@@ -78,6 +84,7 @@ class DeviceParameterLibraryWorker:
         self._lease_seconds = lease_seconds
         self._heartbeat_seconds = heartbeat_seconds
         self._prompt_batch_characters = prompt_batch_characters
+        self._fact_batch_max_fields = fact_batch_max_fields
         self._worker_id = worker_id or f"device-parameter-worker-{uuid4()}"
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -105,6 +112,7 @@ class DeviceParameterLibraryWorker:
                     artifact_reader=self._artifact_reader,
                     llm=self._llm,
                     prompt_batch_characters=self._prompt_batch_characters,
+                    fact_batch_max_fields=self._fact_batch_max_fields,
                 )
                 await handler.execute(
                     extraction.id,
@@ -244,6 +252,7 @@ def build_device_parameter_library_worker(
         lease_seconds=settings.bid_device_worker_lease_seconds,
         heartbeat_seconds=settings.bid_device_worker_heartbeat_seconds,
         prompt_batch_characters=settings.bid_device_prompt_batch_characters,
+        fact_batch_max_fields=settings.bid_device_fact_batch_max_fields,
     )
 
 

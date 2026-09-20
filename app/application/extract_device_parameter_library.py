@@ -22,6 +22,7 @@ from app.agents.bid_device_library_prompts import (
 from app.application.extract_bid_device_library import (
     BidDeviceLibraryExecutionError,
     BidDeviceLibraryNotFoundError,
+    REVIEW_FACT_OUTPUT_TRUNCATED,
     REVIEW_FACT_SOURCE_CONTRACT,
     REVIEW_NO_DEVICE,
     REVIEW_NO_FACTS,
@@ -29,6 +30,7 @@ from app.application.extract_bid_device_library import (
 )
 from app.application.ports.bid_device_library_llm import (
     BidDeviceLibraryLLM,
+    BidDeviceLLMOutputTruncatedError,
     BidDevicePromptSource,
 )
 from app.application.ports.bid_device_library_repository import (
@@ -66,7 +68,10 @@ from app.domain.bid_device_library import (
     normalize_device_name,
 )
 from app.domain.document_ir import DocumentBlockType, DocumentIR
-from app.shared.constants import DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS
+from app.shared.constants import (
+    DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
+    DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+)
 from app.shared.exceptions import PersistenceError
 
 
@@ -89,6 +94,7 @@ class _AppendResult:
     fact_count: int
     contract_rejected: bool = False
     table_invalid: bool = False
+    output_truncated: bool = False
 
 
 class RunDeviceParameterLibraryExtractionHandler:
@@ -103,15 +109,19 @@ class RunDeviceParameterLibraryExtractionHandler:
         artifact_reader: BidDocumentArtifactReader,
         llm: BidDeviceLibraryLLM,
         prompt_batch_characters: int = DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+        fact_batch_max_fields: int = DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
     ) -> None:
         if prompt_batch_characters <= 0:
             raise ValueError("prompt batch character limit must be positive")
+        if fact_batch_max_fields <= 0:
+            raise ValueError("fact batch field limit must be positive")
         self._document_repository = document_repository
         self._library_repository = library_repository
         self._parser = parser
         self._artifact_reader = artifact_reader
         self._llm = llm
         self._prompt_batch_characters = prompt_batch_characters
+        self._fact_batch_max_fields = fact_batch_max_fields
 
     async def execute(
         self,
@@ -274,6 +284,9 @@ class RunDeviceParameterLibraryExtractionHandler:
             if append_result.table_invalid:
                 aggregate.complete = False
                 issues.append(REVIEW_TABLE_INVALID)
+            if append_result.output_truncated:
+                aggregate.complete = False
+                issues.append(REVIEW_FACT_OUTPUT_TRUNCATED)
             if append_result.fact_count == 0:
                 aggregate.complete = False
                 issues.append(REVIEW_NO_FACTS)
@@ -288,23 +301,43 @@ class RunDeviceParameterLibraryExtractionHandler:
         fact_count = 0
         contract_rejected = False
         table_invalid = False
+        output_truncated = False
 
         async def flush_text() -> None:
-            nonlocal fact_count, contract_rejected
+            nonlocal fact_count, contract_rejected, output_truncated
             if not text_sources:
                 return
             sources = tuple(text_sources)
             text_sources.clear()
-            for batch in self._prompt_batches(
-                sources,
-                FACT_SYSTEM_PROMPT,
-                lambda items: build_fact_prompt(segment.device_name, items),
-            ):
+            pending_batches = list(
+                self._prompt_batches(
+                    sources,
+                    FACT_SYSTEM_PROMPT,
+                    lambda items: build_fact_prompt(segment.device_name, items),
+                    max_items=self._fact_batch_max_fields,
+                )
+            )
+            batch_index = 0
+            while batch_index < len(pending_batches):
+                batch = pending_batches[batch_index]
+                batch_index += 1
                 try:
                     output = await self._llm.extract_segment_facts(
                         segment.device_name,
                         batch,
                     )
+                except BidDeviceLLMOutputTruncatedError:
+                    # 输出长度无法在发送前可靠预估。只按完整来源行二分；单行仍截断
+                    # 时停止细分并转人工复核，禁止拆原文或消费残缺 JSON。
+                    if len(batch) < 2:
+                        output_truncated = True
+                        continue
+                    split_index = len(batch) // 2
+                    pending_batches[batch_index:batch_index] = [
+                        batch[:split_index],
+                        batch[split_index:],
+                    ]
+                    continue
                 except ValueError:
                     contract_rejected = True
                     continue
@@ -328,12 +361,25 @@ class RunDeviceParameterLibraryExtractionHandler:
                 except ValueError:
                     table_invalid = True
                     continue
-                for batch in self._table_batches(grid, segment.device_name):
+                pending_batches = list(
+                    self._table_batches(grid, segment.device_name)
+                )
+                batch_index = 0
+                while batch_index < len(pending_batches):
+                    batch = pending_batches[batch_index]
+                    batch_index += 1
                     try:
                         output = await self._llm.extract_table_facts(
                             segment.device_name,
                             batch,
                         )
+                    except BidDeviceLLMOutputTruncatedError:
+                        smaller_batches = self._split_truncated_table_batch(batch)
+                        if not smaller_batches:
+                            output_truncated = True
+                            continue
+                        pending_batches[batch_index:batch_index] = smaller_batches
+                        continue
                     except ValueError:
                         contract_rejected = True
                         continue
@@ -380,9 +426,18 @@ class RunDeviceParameterLibraryExtractionHandler:
             fact_count=fact_count,
             contract_rejected=contract_rejected,
             table_invalid=table_invalid,
+            output_truncated=output_truncated,
         )
 
-    def _prompt_batches(self, items, system_prompt, build_user_prompt):
+    def _prompt_batches(
+        self,
+        items,
+        system_prompt,
+        build_user_prompt,
+        *,
+        max_items: int | None = None,
+    ):
+        """按完整来源单位与完整序列化字符数双阈值生成有序批次。"""
         batches = []
         current = []
         for item in items:
@@ -393,9 +448,22 @@ class RunDeviceParameterLibraryExtractionHandler:
             )
             if not current and size > self._prompt_batch_characters:
                 raise ValueError("single device parameter prompt item exceeds limit")
-            if current and size > self._prompt_batch_characters:
+            item_limit_reached = (
+                max_items is not None and len(current) >= max_items
+            )
+            if current and (
+                item_limit_reached or size > self._prompt_batch_characters
+            ):
                 batches.append(tuple(current))
                 current = [item]
+                single_size = serialized_prompt_character_count(
+                    system_prompt,
+                    build_user_prompt(tuple(current)),
+                )
+                if single_size > self._prompt_batch_characters:
+                    raise ValueError(
+                        "single device parameter prompt item exceeds limit"
+                    )
             else:
                 current.append(item)
         if current:
@@ -428,7 +496,12 @@ class RunDeviceParameterLibraryExtractionHandler:
                 TABLE_FACT_SYSTEM_PROMPT,
                 build_table_fact_prompt(device_name, proposed),
             )
-            if current_rows and size > self._prompt_batch_characters:
+            field_limit_reached = (
+                len(current_rows) >= self._fact_batch_max_fields
+            )
+            if current_rows and (
+                field_limit_reached or size > self._prompt_batch_characters
+            ):
                 batches.append(
                     TenderTableGrid(
                         block_id=grid.block_id,
@@ -455,6 +528,29 @@ class RunDeviceParameterLibraryExtractionHandler:
                 )
             )
         return tuple(batches)
+
+    @staticmethod
+    def _split_truncated_table_batch(
+        grid: TenderTableGrid,
+    ) -> tuple[TenderTableGrid, TenderTableGrid] | tuple[()]:
+        """按完整逻辑数据行二分，并在两批中重复同一原始表头。"""
+        if len(grid.rows) <= 1:
+            return ()
+        header = grid.rows[0]
+        data_rows = grid.rows[1:]
+        if len(data_rows) < 2:
+            return ()
+        split_index = len(data_rows) // 2
+        return (
+            TenderTableGrid(
+                block_id=grid.block_id,
+                rows=(header, *data_rows[:split_index]),
+            ),
+            TenderTableGrid(
+                block_id=grid.block_id,
+                rows=(header, *data_rows[split_index:]),
+            ),
+        )
 
     @staticmethod
     def _with_physical_page(
@@ -496,8 +592,9 @@ class RunDeviceParameterLibraryExtractionHandler:
         for sequence_no, aggregate in enumerate(valid, start=1):
             device_id = uuid4()
             facts: list[TenderDeviceFact] = []
+            deduplicated_facts = self._deduplicate_facts(aggregate.facts)
             for fact_sequence, (fact, sources) in enumerate(
-                aggregate.facts,
+                deduplicated_facts,
                 start=1,
             ):
                 facts.append(
@@ -534,6 +631,31 @@ class RunDeviceParameterLibraryExtractionHandler:
                 )
             )
         return tuple(result)
+
+    @staticmethod
+    def _deduplicate_facts(
+        facts: list[
+            tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]
+        ],
+    ) -> list[tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]]:
+        """仅删除事实文本和完整来源 ID 均相同的重复项，保持首次出现顺序。"""
+        result: list[
+            tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]
+        ] = []
+        seen: set[tuple[object, ...]] = set()
+        for fact, source_map in facts:
+            key = (
+                fact.kind,
+                fact.key_text,
+                fact.value_text,
+                fact.statement_text,
+                tuple(sorted(fact.source_ids)),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append((fact, source_map))
+        return result
 
     @staticmethod
     def _without_device_name_only(

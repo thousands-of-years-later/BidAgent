@@ -16,7 +16,8 @@ from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
 
 DOCX_PARSER_NAME = "python-docx"
-DOCX_PARSER_VERSION = "1.1"
+# 1.2 持久化表格结构判定并保留无可见文字的表，旧 1.1 产物仍可读取。
+DOCX_PARSER_VERSION = "1.2"
 DOCX_PARSER_BACKEND = "ooxml"
 DOCX_DOCUMENT_IR_SCHEMA_VERSION = "2.0"
 DEFAULT_DOCX_ARTIFACT_PREFIX = "product-scope"

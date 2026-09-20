@@ -71,6 +71,9 @@ from app.infrastructure.db.models.product_profile import (
     ProductProfileFeatureModel,
     ProductProfileModel,
 )
+from app.infrastructure.db.repositories.bid_device_product_compliance_repository import (
+    mark_product_compliance_stale_for_categories_locked,
+)
 from app.shared.constants import EMBEDDING_LEASE_OWNER_MAX_LENGTH
 from app.shared.exceptions import (
     InvalidProductCategoryReviewError,
@@ -139,6 +142,11 @@ async def invalidate_product_category_analysis_locked(
     )
     if product is None:
         raise ProductCategoryClassificationConflictError("Product does not exist")
+    await mark_product_compliance_stale_for_categories_locked(
+        session,
+        {product.category_id} if product.category_id is not None else set(),
+        timestamp,
+    )
     product.category_id = None
     product.category_level = None
     product.updated_at = timestamp
@@ -376,6 +384,7 @@ class SqlAlchemyProductCategoryClassificationRepository:
                 analysis.failure_stage = None
                 analysis.error_code = None
                 product = await self._get_locked_product(analysis.product_id)
+                previous_category_id = product.category_id
                 if data.machine_decision is ProductCategoryDecision.CATEGORY:
                     category = await self._get_valid_category(data.machine_category_id)
                     product.category_id = category.id
@@ -401,6 +410,18 @@ class SqlAlchemyProductCategoryClassificationRepository:
                 analysis.lease_until = None
                 analysis.version += 1
                 analysis.updated_at = timestamp
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    {
+                        category_id
+                        for category_id in (
+                            previous_category_id,
+                            product.category_id,
+                        )
+                        if category_id is not None
+                    },
+                    timestamp,
+                )
                 await self._session.flush()
                 return self._to_analysis(analysis)
         except SQLAlchemyError as error:
@@ -420,6 +441,7 @@ class SqlAlchemyProductCategoryClassificationRepository:
                 self._require_claim(analysis, work_item, normalized_worker)
                 await self._require_current_snapshot(work_item, analysis, timestamp)
                 product = await self._get_locked_product(analysis.product_id)
+                previous_category_id = product.category_id
                 product.category_id = None
                 product.category_level = None
                 product.updated_at = timestamp
@@ -439,6 +461,11 @@ class SqlAlchemyProductCategoryClassificationRepository:
                 analysis.projection_status = ProductCategoryProjectionStatus.NOT_DONE.value
                 analysis.version += 1
                 analysis.updated_at = timestamp
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    {previous_category_id} if previous_category_id is not None else set(),
+                    timestamp,
+                )
                 await self._session.flush()
                 return self._to_analysis(analysis)
         except SQLAlchemyError as error:
@@ -536,6 +563,7 @@ class SqlAlchemyProductCategoryClassificationRepository:
                         "Classification is not awaiting this review version"
                     )
                 product = await self._get_locked_product(analysis.product_id)
+                previous_category_id = product.category_id
                 category = (
                     await self._get_valid_category(category_id)
                     if category_id is not None
@@ -573,6 +601,18 @@ class SqlAlchemyProductCategoryClassificationRepository:
                 analysis.projection_status = ProductCategoryProjectionStatus.NOT_DONE.value
                 analysis.version += 1
                 analysis.updated_at = timestamp
+                await mark_product_compliance_stale_for_categories_locked(
+                    self._session,
+                    {
+                        current_category_id
+                        for current_category_id in (
+                            previous_category_id,
+                            product.category_id,
+                        )
+                        if current_category_id is not None
+                    },
+                    timestamp,
+                )
                 await self._session.flush()
                 return self._to_analysis(analysis)
         except SQLAlchemyError as error:

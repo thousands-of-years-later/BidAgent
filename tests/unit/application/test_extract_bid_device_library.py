@@ -24,7 +24,11 @@ from app.agents.bid_device_library_output_schemas import (
 from app.agents.bid_table_vision_output_schemas import (
     VisionTableDeviceName,
     VisionTableDeviceNameOutput,
+    VisionTableFact,
+    VisionTableParameterDevice,
+    VisionTableParameterOutput,
 )
+from app.application.ports.bid_table_vision import TableVisualRenderError, VisualTableImage
 from app.application.extract_bid_device_library import (
     BidDeviceLibraryExecutionError,
     RunBidDeviceLibraryExtractionHandler,
@@ -33,6 +37,9 @@ from app.application.ports.bid_device_extraction_observer import (
     BidDeviceExtractionBranch,
     BidDeviceExtractionStage,
     BidDeviceExtractionStageEvent,
+)
+from app.application.ports.bid_device_library_llm import (
+    BidDeviceLLMOutputTruncatedError,
 )
 from app.application.ports.bid_device_library_repository import TenderDeviceBundle
 from app.domain.bid_device_library import (
@@ -53,9 +60,11 @@ from app.domain.document_ir import (
     DocumentBlockType,
     DocumentIR,
     DocumentPage,
+    TableLayoutKind,
 )
 from app.domain.ori_document import DocumentFormat
 from app.infrastructure.parsing.tender_typography import TenderTypographyResult
+from app.infrastructure.parsing.docx_to_pdf_converter import DocxTableConversionError
 
 
 def _block(
@@ -70,6 +79,7 @@ def _block(
         id=block_id,
         type=kind,
         text=text,
+        table_layout=(TableLayoutKind.SIMPLE if kind is DocumentBlockType.TABLE else None),
         source=DocumentBlockSource(
             artifact=artifact,
             source_pointer=source_pointer or f"/{block_id}",
@@ -267,6 +277,337 @@ class _Vision:
     async def identify_device_names(self, pdf_stream, table_group):
         self.called = True
         return self.output
+
+
+class _VisualPreparer:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def prepare(self, source_stream, located, file_format):
+        self.calls.append(located.block.id)
+        return (
+            VisualTableImage(
+                source_block_id=located.block.id,
+                rendered_page_number=1,
+                original_page_number=located.physical_page_number,
+                png_bytes=b"image",
+            ),
+        )
+
+
+class _ParameterVision(_Vision):
+    def __init__(self) -> None:
+        super().__init__()
+        self.known_names: list[str | None] = []
+
+    async def extract_parameters(self, images, *, known_device_name=None):
+        self.called = True
+        self.known_names.append(known_device_name)
+        return VisionTableParameterOutput(
+            devices=(
+                VisionTableParameterDevice(
+                    device_name=known_device_name or "监护仪",
+                    facts=(
+                        VisionTableFact(
+                            kind=BidDeviceFactKind.KEY_VALUE,
+                            key_text="采样率",
+                            value_text="1000Hz",
+                            source_block_id=images[0].source_block_id,
+                            rendered_page_number=images[0].rendered_page_number,
+                            evidence_text="采样率 1000Hz",
+                        ),
+                    ),
+                ),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_complex_docx_table_uses_isolated_visual_parameters_in_heading_path() -> None:
+    extraction, section, document, _ = _fixture()
+    complex_table = _block(
+        "complex-table",
+        DocumentBlockType.TABLE,
+        "| 设备 | 参数 |\n| 监护仪 | 采样率 1000Hz |",
+        artifact="word/document.xml",
+        source_pointer="/w:document[1]/w:body[1]/w:tbl[1]",
+    ).model_copy(update={"table_layout": TableLayoutKind.COMPLEX})
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("device", DocumentBlockType.TITLE, "监护仪"),
+                    complex_table,
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    repository = _LibraryRepository(extraction)
+    preparer = _VisualPreparer()
+    vision = _ParameterVision()
+
+    class _VisualHeadingLLM(_LLM):
+        async def extract_segment_facts(self, device_name, items):
+            return SegmentFactExtractionOutput()
+
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_VisualHeadingLLM(),
+        vision=vision,
+        visual_image_preparer=preparer,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert preparer.calls == ["complex-table"]
+    assert vision.known_names == ["监护仪"]
+    assert repository.finalized is not None
+    fact = repository.finalized[1][0].facts[0]
+    assert fact.fact_text == "采样率：1000Hz"
+    assert fact.source_refs[0].source_pointer == complex_table.source.source_pointer
+    assert repository.vision_model_name == "vision-model"
+
+
+@pytest.mark.asyncio
+async def test_complex_pdf_table_uses_visual_parameters_without_grid_parser() -> None:
+    extraction, section, document, _ = _fixture()
+    document = replace(document, file_format=DocumentFormat.PDF)
+    complex_table = _block(
+        "complex-table", DocumentBlockType.TABLE, '<table><tr><td colspan="2">监护仪</td></tr></table>'
+    )
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=1,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    complex_table,
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+
+    class _NoNamesLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(DeviceLineResult(line_id=line.line_id, device_names=()) for line in lines)
+            )
+
+        async def classify_table_header(self, grid):
+            raise AssertionError("复杂表格不应先依赖文本网格表头")
+
+    repository = _LibraryRepository(extraction)
+    preparer = _VisualPreparer()
+    vision = _ParameterVision()
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_NoNamesLLM(),
+        vision=vision,
+        visual_image_preparer=preparer,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert preparer.calls == ["complex-table"]
+    assert vision.known_names == [None]
+    assert repository.finalized is not None
+    assert repository.finalized[1][0].device.name == "监护仪"
+    assert repository.finalized[1][0].facts[0].fact_text == "采样率：1000Hz"
+
+
+@pytest.mark.asyncio
+async def test_docx_visual_converter_failure_is_technical_vision_failure() -> None:
+    extraction, section, document, _ = _fixture()
+    complex_table = _block(
+        "complex-table", DocumentBlockType.TABLE, "| 设备 | 参数 |"
+    ).model_copy(update={"table_layout": TableLayoutKind.COMPLEX})
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    complex_table,
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+
+    class _NoNamesLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(DeviceLineResult(line_id=line.line_id, device_names=()) for line in lines)
+            )
+
+    class _FailingPreparer:
+        async def prepare(self, source_stream, located, file_format):
+            raise DocxTableConversionError("converter unavailable")
+
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=_LibraryRepository(extraction),
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_NoNamesLLM(),
+        vision=_ParameterVision(),
+        visual_image_preparer=_FailingPreparer(),
+    )
+
+    with pytest.raises(BidDeviceLibraryExecutionError) as captured:
+        await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert captured.value.stage is BidDeviceLibraryFailureStage.VISION
+    assert captured.value.error_code == "DOCX_TABLE_CONVERSION_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_visual_pdf_render_failure_is_technical_vision_failure() -> None:
+    extraction, section, document, _ = _fixture()
+    document = replace(document, file_format=DocumentFormat.PDF)
+    table = _block("complex-table", DocumentBlockType.TABLE, "")
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=1,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    table,
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+
+    class _NoNamesLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(DeviceLineResult(line_id=line.line_id, device_names=()) for line in lines)
+            )
+
+    class _FailingPreparer:
+        async def prepare(self, source_stream, located, file_format):
+            raise TableVisualRenderError("source PDF cannot be rendered")
+
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=_LibraryRepository(extraction),
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_NoNamesLLM(),
+        vision=_ParameterVision(),
+        visual_image_preparer=_FailingPreparer(),
+    )
+
+    with pytest.raises(BidDeviceLibraryExecutionError) as captured:
+        await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert captured.value.stage is BidDeviceLibraryFailureStage.VISION
+    assert captured.value.error_code == "TABLE_VISUAL_RENDER_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_complex_annex_table_uses_visual_parameters_with_caption_device() -> None:
+    extraction, section, document, _ = _fixture()
+    table = _block(
+        "annex-table", DocumentBlockType.TABLE, "| 设备 | 参数 |"
+    ).model_copy(update={"table_layout": TableLayoutKind.COMPLEX})
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("annex", DocumentBlockType.TEXT, "附表1：监护仪"),
+                    table,
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+
+    class _AnnexLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(
+                        line_id=line.line_id,
+                        device_names=("监护仪",) if line.line_id == "annex:0" else (),
+                    )
+                    for line in lines
+                )
+            )
+
+        async def extract_table_facts(self, device_name, grid):
+            raise AssertionError("复杂附表不得进入文本网格提取")
+
+    preparer = _VisualPreparer()
+    vision = _ParameterVision()
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_AnnexLLM(),
+        vision=vision,
+        visual_image_preparer=preparer,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert preparer.calls == ["annex-table"]
+    assert vision.known_names == ["监护仪"]
+    assert repository.finalized is not None
+    assert repository.finalized[1][0].facts[0].fact_text == "采样率：1000Hz"
 
 
 @pytest.mark.asyncio
@@ -1410,6 +1751,236 @@ async def test_annex_fact_contract_rejection_reviews_one_device_and_publishes_ot
 
 
 @pytest.mark.asyncio
+async def test_annex_table_fact_truncation_rebatches_complete_logical_rows() -> None:
+    """输出超限只缩小事实批次，所有逻辑行最终仍应各提取一次。"""
+    extraction, section, document, _ = _fixture()
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("annex", DocumentBlockType.TEXT, "附表：监护仪"),
+                    _block(
+                        "table",
+                        DocumentBlockType.TABLE,
+                        "参数 | 要求\n"
+                        "用途 | 临床监护\n"
+                        "采样率 | 1000Hz\n"
+                        "通道数 | 12\n"
+                        "续航 | 8小时",
+                    ),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_row_counts: list[int] = []
+
+    class _TruncatedThenCompleteLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(
+                        line_id=line.line_id,
+                        device_names=(("监护仪",) if line.line_id == "annex:0" else ()),
+                    )
+                    for line in lines
+                )
+            )
+
+        async def extract_table_facts(self, device_name, grid):
+            requested_row_counts.append(len(grid.rows))
+            if len(grid.rows) > 3:
+                raise BidDeviceLLMOutputTruncatedError(
+                    "LLM JSON output was truncated"
+                )
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=row[0].text,
+                        value_text=row[1].text,
+                        source_ids=(row[0].cell_id, row[1].cell_id),
+                    )
+                    for row in grid.rows[1:]
+                )
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_TruncatedThenCompleteLLM(),
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_row_counts == [5, 3, 3]
+    assert repository.finalized is not None
+    bundle = repository.finalized[1][0]
+    assert bundle.device.name == "监护仪"
+    assert bundle.device.fact_count == 4
+    assert [fact.key_text for fact in bundle.facts] == [
+        "用途",
+        "采样率",
+        "通道数",
+        "续航",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_irreducible_table_fact_truncation_requires_review_without_looping() -> None:
+    """单个逻辑数据行仍超限时不得拆格、无限重试或发布残缺设备。"""
+    extraction, section, document, _ = _fixture()
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("annex", DocumentBlockType.TEXT, "附表：监护仪"),
+                    _block("table", DocumentBlockType.TABLE, "参数 | 要求\n用途 | 临床监护"),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    request_count = 0
+
+    class _AlwaysTruncatedLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(
+                        line_id=line.line_id,
+                        device_names=(("监护仪",) if line.line_id == "annex:0" else ()),
+                    )
+                    for line in lines
+                )
+            )
+
+        async def extract_table_facts(self, device_name, grid):
+            nonlocal request_count
+            request_count += 1
+            raise BidDeviceLLMOutputTruncatedError(
+                "LLM JSON output was truncated"
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_AlwaysTruncatedLLM(),
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert request_count == 1
+    assert result.status is BidDeviceLibraryStatus.NEEDS_HUMAN_REVIEW
+    assert "FACT_OUTPUT_TRUNCATED" in result.review_issues
+    assert repository.finalized is not None
+    assert repository.finalized[1] == ()
+
+
+@pytest.mark.asyncio
+async def test_heading_fact_truncation_rebatches_complete_source_lines() -> None:
+    """标题区间事实响应超限后按完整来源行二分，并保持所有事实顺序。"""
+    extraction, section, document, _ = _fixture()
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("device", DocumentBlockType.TITLE, "监护仪"),
+                    _block("fact-1", DocumentBlockType.TEXT, "用途：临床监护"),
+                    _block("fact-2", DocumentBlockType.TEXT, "采样率：1000Hz"),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_source_counts: list[int] = []
+
+    class _TruncatedHeadingLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(
+                        line_id=line.line_id,
+                        device_names=(("监护仪",) if line.text == "监护仪" else ()),
+                    )
+                    for line in lines
+                )
+            )
+
+        async def extract_segment_facts(self, device_name, items):
+            requested_source_counts.append(len(items))
+            if len(items) > 2:
+                raise BidDeviceLLMOutputTruncatedError(
+                    "LLM JSON output was truncated"
+                )
+            facts = []
+            for item in items:
+                if "：" not in item.text:
+                    continue
+                key, value = item.text.split("：", maxsplit=1)
+                facts.append(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=key,
+                        value_text=value,
+                        source_ids=(item.source_id,),
+                    )
+                )
+            return SegmentFactExtractionOutput(facts=tuple(facts))
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_TruncatedHeadingLLM(),
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_source_counts == [3, 1, 2]
+    assert repository.finalized is not None
+    bundle = repository.finalized[1][0]
+    assert [fact.key_text for fact in bundle.facts] == ["用途", "采样率"]
+
+
+@pytest.mark.asyncio
 async def test_annex_lines_sharing_one_table_are_reviewed_as_a_group() -> None:
     extraction, section, document, _ = _fixture()
     ir = DocumentIR(
@@ -1620,3 +2191,318 @@ async def test_multi_device_line_is_reviewed_while_complete_device_is_published(
     _, devices, issues = repository.finalized
     assert [bundle.device.name for bundle in devices] == ["呼吸机"]
     assert issues == ("MULTIPLE_DEVICES_IN_LINE",)
+
+
+@pytest.mark.asyncio
+async def test_heading_text_facts_split_at_thirty_candidate_lines() -> None:
+    """标题路径按非空来源行计数，31 个候选字段必须拆为 30 + 1。"""
+    extraction, section, document, _ = _fixture()
+    parameter_lines = tuple(f"参数{i}：值{i}" for i in range(30))
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("device", DocumentBlockType.TITLE, "监护仪"),
+                    _block("facts", DocumentBlockType.TEXT, "\n".join(parameter_lines)),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_counts: list[int] = []
+
+    class _BatchingLLM(_LLM):
+        async def extract_segment_facts(self, device_name, items):
+            requested_counts.append(len(items))
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=item.text.split("：", maxsplit=1)[0],
+                        value_text=item.text.split("：", maxsplit=1)[1],
+                        source_ids=(item.source_id,),
+                    )
+                    for item in items
+                    if "：" in item.text
+                )
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_BatchingLLM(),
+        fact_batch_max_fields=30,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    # 标题设备行也属于文本证据，因此它与 30 条参数行合计 31 个完整来源单位。
+    assert requested_counts == [30, 1]
+    assert repository.finalized is not None
+    assert repository.finalized[1][0].device.fact_count == 30
+
+
+@pytest.mark.asyncio
+async def test_annex_table_batches_cap_data_rows_and_deduplicate_repeated_header_fact() -> None:
+    """附表数据行按 30 + 1 分批；表头不占配额且其完全重复事实只保存一次。"""
+    extraction, section, document, _ = _fixture()
+    table_rows = ["参数 | 要求", *(f"参数{i} | 值{i}" for i in range(31))]
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("annex", DocumentBlockType.TEXT, "附表：监护仪"),
+                    _block("table", DocumentBlockType.TABLE, "\n".join(table_rows)),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_data_rows: list[int] = []
+
+    class _BatchingAnnexLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(
+                        line_id=line.line_id,
+                        device_names=(("监护仪",) if line.line_id == "annex:0" else ()),
+                    )
+                    for line in lines
+                )
+            )
+
+        async def extract_table_facts(self, device_name, grid):
+            requested_data_rows.append(len(grid.rows) - 1)
+            header = grid.rows[0]
+            return SegmentFactExtractionOutput(
+                facts=(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=header[0].text,
+                        value_text=header[1].text,
+                        source_ids=(header[0].cell_id, header[1].cell_id),
+                    ),
+                )
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_BatchingAnnexLLM(),
+        fact_batch_max_fields=30,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_data_rows == [30, 1]
+    assert repository.finalized is not None
+    bundle = repository.finalized[1][0]
+    assert bundle.device.fact_count == 1
+    assert [(fact.key_text, fact.value_text) for fact in bundle.facts] == [
+        ("参数", "要求")
+    ]
+
+
+def test_tender_handler_rejects_non_positive_fact_batch_limit() -> None:
+    extraction, section, document, ir = _fixture()
+    with pytest.raises(ValueError, match="fact batch field limit must be positive"):
+        RunBidDeviceLibraryExtractionHandler(
+            document_repository=_SingleRepository(document),
+            section_repository=_SingleRepository(section),
+            library_repository=_LibraryRepository(extraction),
+            artifact_reader=_ArtifactReader(ir),
+            typography_extractor=_Typography(),
+            llm=_LLM(),
+            fact_batch_max_fields=0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_table_fallback_repeats_device_row_without_consuming_field_quota() -> None:
+    """兜底切片每批重复表头和设备行，但 31 条可变参数仍应拆为 30 + 1。"""
+    extraction, section, document, _ = _fixture()
+    table_rows = [
+        "字段 | 参数",
+        "设备名称：监护仪 | 型号A",
+        *(f"参数{i} | 值{i}" for i in range(31)),
+    ]
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=None,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("table", DocumentBlockType.TABLE, "\n".join(table_rows)),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_data_rows: list[int] = []
+
+    class _FallbackBatchingLLM(_LLM):
+        async def identify_device_lines(self, lines):
+            return DeviceLineIdentificationOutput(
+                lines=tuple(
+                    DeviceLineResult(line_id=line.line_id, device_names=())
+                    for line in lines
+                )
+            )
+
+        async def classify_table_header(self, grid):
+            return TableHeaderAssessmentOutput(
+                verdict=TableParameterVerdict.CONTAINS_PARAMETERS,
+            )
+
+        async def detect_cross_reference(self, cells):
+            return TableCrossReferenceOutput(
+                verdict=CrossReferenceVerdict.NO_REFERENCE,
+            )
+
+        async def identify_table_device_name_cells(self, cells):
+            return TableDeviceCellIdentificationOutput(
+                cells=tuple(
+                    TableDeviceCellResult(
+                        cell_id=cell.cell_id,
+                        device_names=(("监护仪",) if "设备名称" in cell.text else ()),
+                    )
+                    for cell in cells
+                )
+            )
+
+        async def extract_table_facts(self, device_name, grid):
+            assert grid.rows[1][0].text == "设备名称：监护仪"
+            requested_data_rows.append(len(grid.rows) - 2)
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=row[0].text,
+                        value_text=row[1].text,
+                        source_ids=(row[0].cell_id, row[1].cell_id),
+                    )
+                    for row in grid.rows[2:]
+                )
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_FallbackBatchingLLM(),
+        fact_batch_max_fields=30,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_data_rows == [30, 1]
+    assert repository.finalized is not None
+    assert repository.finalized[1][0].device.fact_count == 31
+
+
+@pytest.mark.asyncio
+async def test_heading_embedded_table_counts_each_logical_data_row() -> None:
+    """标题区间内的表格不能折叠成一个文本字段，必须按逻辑数据行 30 + 1 分批。"""
+    extraction, section, document, _ = _fixture()
+    table_rows = ["参数 | 要求", *(f"参数{i} | 值{i}" for i in range(31))]
+    ir = DocumentIR(
+        schema_version="2.0",
+        document_id=str(document.id),
+        parser_name="test",
+        parser_version="1",
+        parser_backend="test",
+        pages=(
+            DocumentPage(
+                document_order=1,
+                physical_page_number=15,
+                blocks=(
+                    _block("start", DocumentBlockType.TITLE, "第三章 技术要求"),
+                    _block("device", DocumentBlockType.TITLE, "监护仪"),
+                    _block("table", DocumentBlockType.TABLE, "\n".join(table_rows)),
+                    _block("end", DocumentBlockType.TITLE, "第四章 合同"),
+                ),
+            ),
+        ),
+    )
+    requested_data_rows: list[int] = []
+
+    class _HeadingTableLLM(_LLM):
+        async def extract_segment_facts(self, device_name, items):
+            # 起始设备标题仍作为文本证据发送，但不能被伪造成参数事实。
+            assert [item.text for item in items] == ["监护仪"]
+            return SegmentFactExtractionOutput()
+
+        async def extract_table_facts(self, device_name, grid):
+            requested_data_rows.append(len(grid.rows) - 1)
+            return SegmentFactExtractionOutput(
+                facts=tuple(
+                    AtomicFactOutput(
+                        kind=BidDeviceFactKind.KEY_VALUE,
+                        key_text=row[0].text,
+                        value_text=row[1].text,
+                        source_ids=(row[0].cell_id, row[1].cell_id),
+                    )
+                    for row in grid.rows[1:]
+                )
+            )
+
+    repository = _LibraryRepository(extraction)
+    handler = RunBidDeviceLibraryExtractionHandler(
+        document_repository=_SingleRepository(document),
+        section_repository=_SingleRepository(section),
+        library_repository=repository,
+        artifact_reader=_ArtifactReader(ir),
+        typography_extractor=_Typography(),
+        llm=_HeadingTableLLM(),
+        fact_batch_max_fields=30,
+    )
+
+    result = await handler.execute(extraction.id, worker_id="worker", generation=1)
+
+    assert result.status is BidDeviceLibraryStatus.COMPLETED
+    assert requested_data_rows == [30, 1]
+    assert repository.finalized is not None
+    bundle = repository.finalized[1][0]
+    assert bundle.device.fact_count == 31
+    assert all(
+        ref.physical_page_number == 15
+        for fact in bundle.facts
+        for ref in fact.source_refs
+    )

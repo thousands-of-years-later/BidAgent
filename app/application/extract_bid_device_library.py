@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from uuid import UUID, uuid4
 
 from app.agents.bid_device_library_output_schemas import (
@@ -21,9 +21,16 @@ from app.agents.bid_device_library_prompts import (
     build_table_fact_prompt,
     serialized_prompt_character_count,
 )
-from app.application.ports.bid_table_vision import BidTableVision
+from app.application.ports.bid_table_vision import (
+    BidTableVision,
+    DocxTableConversionError,
+    TableVisualRenderError,
+    TenderTableVisualImagePreparer,
+    VisualTableImage,
+)
 from app.application.ports.bid_device_library_llm import (
     BidDeviceLibraryLLM,
+    BidDeviceLLMOutputTruncatedError,
     BidDevicePromptSource,
 )
 from app.application.ports.bid_device_extraction_observer import (
@@ -50,6 +57,7 @@ from app.business.bid_parsing.tender_device_library import (
     TenderAnnexTableBinding,
     TenderAnnexTableResolver,
     TenderCandidateLine,
+    LocatedDocumentBlock,
     TenderContentRange,
     TenderDeviceCandidateExtractor,
     TenderDeviceContentSegmenter,
@@ -62,7 +70,8 @@ from app.business.bid_parsing.tender_device_library import (
     TenderCrossPageTableGrouper,
     TenderDeviceNameCellMatcher,
     TenderTableGroup,
-    TenderTableMarkdownSerializer,
+    TenderTableLocator,
+    TenderTableVisualRouter,
 )
 from app.domain.bid_device_library import (
     BidDeviceExtractionPath,
@@ -77,6 +86,10 @@ from app.domain.bid_device_library import (
     normalize_device_name,
 )
 from app.shared.exceptions import PersistenceError
+from app.shared.constants import (
+    DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
+    DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+)
 from app.domain.bid_document import BidDocumentType
 from app.domain.bid_document_section import BidDocumentSectionAnalysisStatus
 from app.domain.document_ir import DocumentBlockType
@@ -93,9 +106,11 @@ REVIEW_ANNEX_TABLE_MISSING = "ANNEX_TABLE_MISSING"
 REVIEW_ANNEX_TABLE_SHARED = "ANNEX_TABLE_SHARED"
 REVIEW_TABLE_VISION_DEVICE_UNKNOWN = "TABLE_VISION_DEVICE_UNKNOWN"
 REVIEW_DOCX_TABLE_VISION_UNAVAILABLE = "DOCX_TABLE_VISION_UNAVAILABLE"
+REVIEW_TABLE_VISUAL_SOURCE_UNRESOLVED = "TABLE_VISUAL_SOURCE_UNRESOLVED"
+REVIEW_TABLE_VISUAL_PARAMETERS_UNKNOWN = "TABLE_VISUAL_PARAMETERS_UNKNOWN"
 REVIEW_TABLE_DEVICE_ROW_CONFLICT = "TABLE_DEVICE_ROW_CONFLICT"
 REVIEW_FACT_SOURCE_CONTRACT = "FACT_SOURCE_CONTRACT_REJECTED"
-DEFAULT_PROMPT_BATCH_CHARACTERS = 40_000
+REVIEW_FACT_OUTPUT_TRUNCATED = "FACT_OUTPUT_TRUNCATED"
 
 
 class BidDeviceLibraryNotFoundError(Exception):
@@ -129,11 +144,15 @@ class _DeviceAggregate:
 
 
 @dataclass(frozen=True, slots=True)
-class _TableFactAppendResult:
-    """记录单个设备所有事实批次的有效数量及是否存在受限契约拒绝。"""
+class _FactAppendResult:
+    """记录事实批次的有效数量、契约拒绝及不可继续细分的输出截断。"""
 
     fact_count: int
     contract_rejected: bool
+    output_truncated: bool
+    table_invalid: bool = False
+    vision_used: bool = False
+    visual_issues: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,9 +177,15 @@ class RunBidDeviceLibraryExtractionHandler:
         typography_extractor: TenderTypographyExtractor,
         llm: BidDeviceLibraryLLM,
         vision: BidTableVision | None = None,
-        prompt_batch_characters: int = DEFAULT_PROMPT_BATCH_CHARACTERS,
+        visual_image_preparer: TenderTableVisualImagePreparer | None = None,
+        prompt_batch_characters: int = DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+        fact_batch_max_fields: int = DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
         stage_observer: BidDeviceExtractionStageObserver | None = None,
     ) -> None:
+        if prompt_batch_characters <= 0:
+            raise ValueError("prompt batch character limit must be positive")
+        if fact_batch_max_fields <= 0:
+            raise ValueError("fact batch field limit must be positive")
         self._document_repository = document_repository
         self._section_repository = section_repository
         self._library_repository = library_repository
@@ -168,7 +193,9 @@ class RunBidDeviceLibraryExtractionHandler:
         self._typography_extractor = typography_extractor
         self._llm = llm
         self._vision = vision
+        self._visual_image_preparer = visual_image_preparer
         self._prompt_batch_characters = prompt_batch_characters
+        self._fact_batch_max_fields = fact_batch_max_fields
         self._stage_observer = (
             stage_observer or NullBidDeviceExtractionStageObserver()
         )
@@ -289,10 +316,11 @@ class RunBidDeviceLibraryExtractionHandler:
                     path,
                     body,
                 )
-                aggregates, issues = await self._extract_annex_table_path(
+                aggregates, issues, vision_used = await self._extract_annex_table_path(
                     body,
                     annex_candidates,
                     annex_identifications,
+                    document,
                 )
             else:
                 heading_candidates = (
@@ -319,10 +347,11 @@ class RunBidDeviceLibraryExtractionHandler:
                         path,
                         body,
                     )
-                    aggregates, issues = await self._extract_heading_path(
+                    aggregates, issues, vision_used = await self._extract_heading_path(
                         body,
                         heading_candidates,
                         heading_identifications,
+                        document,
                     )
                 else:
                     path = BidDeviceExtractionPath.TABLE_FALLBACK
@@ -427,14 +456,19 @@ class RunBidDeviceLibraryExtractionHandler:
         body: TenderSectionBody,
         candidates: tuple[TenderCandidateLine, ...],
         identifications: tuple[DeviceLineResult, ...],
-    ) -> tuple[dict[str, _DeviceAggregate], list[str]]:
+        document,
+    ) -> tuple[dict[str, _DeviceAggregate], list[str], bool]:
         """附表行命中设备后，只绑定其下方首表，不再混入其他候选路径。"""
         candidate_by_id = {candidate.line_id: candidate for candidate in candidates}
         bindings: dict[
             str,
             list[tuple[TenderCandidateLine, str, TenderAnnexTableBinding]],
         ] = {}
+        visual_bindings: dict[
+            str, list[tuple[TenderCandidateLine, str, LocatedDocumentBlock]]
+        ] = {}
         issues: list[str] = []
+        vision_used = False
         resolver = TenderAnnexTableResolver()
         for identification in identifications:
             if not identification.device_names:
@@ -442,6 +476,23 @@ class RunBidDeviceLibraryExtractionHandler:
             candidate = candidate_by_id[identification.line_id]
             if len(identification.device_names) != 1:
                 issues.append(REVIEW_MULTIPLE_DEVICES)
+                continue
+            located = next(
+                (
+                    item for item in body.blocks
+                    if item.block.id == candidate.source_ref.block_id
+                    and item.block.type is DocumentBlockType.TABLE
+                ),
+                None,
+            )
+            if located is None:
+                located = TenderTableLocator.first_after(body, candidate)
+            if located is not None and TenderTableVisualRouter.requires_vision(
+                located.block, document.file_format
+            ):
+                visual_bindings.setdefault(located.block.id, []).append(
+                    (candidate, identification.device_names[0], located)
+                )
                 continue
             try:
                 binding = resolver.first_after(body, candidate)
@@ -479,25 +530,49 @@ class RunBidDeviceLibraryExtractionHandler:
                 preserve_device_row=False,
             )
             if append_result.contract_rejected:
-                # JSON、来源白名单或逐字原文契约错误不能重试，也不能把不完整设备入库；
-                # 仅标记本设备不完整并继续其他唯一绑定，使此前有效设备仍可原子发布。
+                # JSON 或字段结构错误会立即到达这里；来源白名单或逐字原文错误则已在
+                # LLM 适配器耗尽三次重试。两者均不能把不完整设备入库，仅标记本设备
+                # 不完整并继续其他唯一绑定，使此前有效设备仍可原子发布。
                 aggregate.complete = False
                 issues.append(REVIEW_FACT_SOURCE_CONTRACT)
+            if append_result.output_truncated:
+                aggregate.complete = False
+                issues.append(REVIEW_FACT_OUTPUT_TRUNCATED)
             if append_result.fact_count == 0:
                 aggregate.complete = False
                 issues.append(REVIEW_NO_FACTS)
-        return aggregates, issues
+        for entries in visual_bindings.values():
+            first_candidate, first_name, located = entries[0]
+            # 独立表题已唯一确定设备时提供归属提示；表内附表行或多个候选
+            # 共用一表时由视觉模型自行逐设备识别，避免把整表参数错归给一台设备。
+            known_device_name = (
+                first_name
+                if len(entries) == 1 and first_candidate.source_ref.table_row is None
+                else None
+            )
+            _, visual_issues, used = await self._append_visual_table_facts(
+                aggregates,
+                located,
+                document,
+                known_device_name=known_device_name,
+                first_order=(first_candidate.order, 0),
+            )
+            issues.extend(visual_issues)
+            vision_used = vision_used or used
+        return aggregates, issues, vision_used
 
     async def _extract_heading_path(
         self,
         body: TenderSectionBody,
         candidates: tuple[TenderCandidateLine, ...],
         identifications: tuple[DeviceLineResult, ...],
-    ) -> tuple[dict[str, _DeviceAggregate], list[str]]:
+        document,
+    ) -> tuple[dict[str, _DeviceAggregate], list[str], bool]:
         candidate_by_id = {candidate.line_id: candidate for candidate in candidates}
         markers = [item for item in identifications if item.device_names]
         aggregates: dict[str, _DeviceAggregate] = {}
         issues: list[str] = []
+        vision_used = False
         segmenter = TenderDeviceContentSegmenter()
         for marker_index, marker in enumerate(markers):
             candidate = candidate_by_id[marker.line_id]
@@ -517,31 +592,30 @@ class RunBidDeviceLibraryExtractionHandler:
             )
             aggregate.source_refs.append(candidate.source_ref)
             content_range = segmenter.locate(body, candidate, next_candidate)
-            try:
-                sources = self._segment_sources(body, content_range)
-            except ValueError:
+            append_result = await self._append_heading_content_facts(
+                aggregate,
+                name,
+                body,
+                content_range,
+                document,
+            )
+            vision_used = vision_used or append_result.vision_used
+            if append_result.contract_rejected:
+                aggregate.complete = False
+                issues.append(REVIEW_FACT_SOURCE_CONTRACT)
+            if append_result.output_truncated:
+                aggregate.complete = False
+                issues.append(REVIEW_FACT_OUTPUT_TRUNCATED)
+            if append_result.table_invalid:
                 aggregate.complete = False
                 issues.append(REVIEW_TABLE_INVALID)
-                continue
-            if not sources:
+            if append_result.visual_issues:
+                aggregate.complete = False
+                issues.extend(append_result.visual_issues)
+            if append_result.fact_count == 0:
                 aggregate.complete = False
                 issues.append(REVIEW_NO_FACTS)
-                continue
-            segment_fact_count = 0
-            for batch in self._prompt_batches(
-                sources,
-                FACT_SYSTEM_PROMPT,
-                lambda items: build_fact_prompt(name, items),
-            ):
-                output = await self._llm.extract_segment_facts(name, batch)
-                source_map = {item.source_id: item for item in batch}
-                valid_facts = self._without_device_name_only(name, output.facts)
-                aggregate.facts.extend((fact, source_map) for fact in valid_facts)
-                segment_fact_count += len(valid_facts)
-            if segment_fact_count == 0:
-                aggregate.complete = False
-                issues.append(REVIEW_NO_FACTS)
-        return aggregates, issues
+        return aggregates, issues, vision_used
 
     async def _extract_table_fallback_path(
         self,
@@ -553,8 +627,14 @@ class RunBidDeviceLibraryExtractionHandler:
         issues: list[str] = []
         parser = TenderTableGridParser()
         grids_by_block_id: dict[str, TenderTableGrid] = {}
+        visual_tables = []
         for located in body.blocks:
             if located.block.type is not DocumentBlockType.TABLE:
+                continue
+            if TenderTableVisualRouter.requires_vision(
+                located.block, document.file_format
+            ):
+                visual_tables.append(located)
                 continue
             try:
                 grid = parser.parse(located.block)
@@ -572,7 +652,24 @@ class RunBidDeviceLibraryExtractionHandler:
         vision_used = False
         source_stream = None
         try:
-            for group in groups:
+            work_items = [
+                (group.fragments[0].located.order, None, group)
+                for group in groups
+            ]
+            work_items.extend((located.order, located, None) for located in visual_tables)
+            for _, visual_table, group in sorted(work_items, key=lambda item: item[0]):
+                if visual_table is not None:
+                    _, visual_issues, used = await self._append_visual_table_facts(
+                        aggregates,
+                        visual_table,
+                        document,
+                        known_device_name=None,
+                        first_order=(visual_table.order, 0),
+                    )
+                    issues.extend(visual_issues)
+                    vision_used = vision_used or used
+                    continue
+                assert group is not None
                 grid = group.grid
                 if len(grid.rows) < 2:
                     issues.append(REVIEW_TABLE_INVALID)
@@ -669,6 +766,9 @@ class RunBidDeviceLibraryExtractionHandler:
                     if append_result.contract_rejected:
                         aggregate.complete = False
                         issues.append(REVIEW_FACT_SOURCE_CONTRACT)
+                    if append_result.output_truncated:
+                        aggregate.complete = False
+                        issues.append(REVIEW_FACT_OUTPUT_TRUNCATED)
                     if append_result.fact_count == 0:
                         aggregate.complete = False
                         issues.append(REVIEW_NO_FACTS)
@@ -676,6 +776,128 @@ class RunBidDeviceLibraryExtractionHandler:
             if source_stream is not None:
                 source_stream.close()
         return aggregates, issues, vision_used
+
+    async def _append_visual_table_facts(
+        self,
+        aggregates: dict[str, _DeviceAggregate],
+        located,
+        document,
+        *,
+        known_device_name: str | None,
+        first_order: tuple[int, int],
+    ) -> tuple[int, list[str], bool]:
+        """只把视觉结果中可指回本次原文表格图片的参数写入设备聚合。"""
+        if self._vision is None or self._visual_image_preparer is None:
+            raise BidDeviceLibraryExecutionError(
+                BidDeviceLibraryFailureStage.VISION,
+                "TABLE_PARAMETER_VISION_NOT_CONFIGURED",
+            )
+        try:
+            source_stream = await self._artifact_reader.open_source(document.object_key)
+        except Exception as error:
+            raise BidDeviceLibraryExecutionError(
+                BidDeviceLibraryFailureStage.ARTIFACT,
+                "SOURCE_DOCUMENT_LOAD_FAILED",
+            ) from error
+        try:
+            try:
+                images = await self._visual_image_preparer.prepare(
+                    source_stream, located, document.file_format
+                )
+            except DocxTableConversionError as error:
+                raise BidDeviceLibraryExecutionError(
+                    BidDeviceLibraryFailureStage.VISION,
+                    "DOCX_TABLE_CONVERSION_FAILED",
+                ) from error
+            except TableVisualRenderError as error:
+                raise BidDeviceLibraryExecutionError(
+                    BidDeviceLibraryFailureStage.VISION,
+                    "TABLE_VISUAL_RENDER_FAILED",
+                ) from error
+            except ValueError:
+                # 来源路径或 PDF bbox 不可信时保留业务未知，不猜测附近的表格。
+                return 0, [REVIEW_TABLE_VISUAL_SOURCE_UNRESOLVED], False
+            except Exception as error:
+                raise BidDeviceLibraryExecutionError(
+                    BidDeviceLibraryFailureStage.VISION,
+                    "TABLE_VISUAL_RENDER_FAILED",
+                ) from error
+        finally:
+            source_stream.close()
+        if not images:
+            return 0, [REVIEW_TABLE_VISUAL_SOURCE_UNRESOLVED], False
+        try:
+            output = await self._vision.extract_parameters(
+                images, known_device_name=known_device_name
+            )
+        except Exception as error:
+            raise BidDeviceLibraryExecutionError(
+                BidDeviceLibraryFailureStage.VISION,
+                "TABLE_VISION_PARAMETER_EXTRACTION_FAILED",
+            ) from error
+
+        image_by_source: dict[tuple[str, int], VisualTableImage] = {
+            (image.source_block_id, image.rendered_page_number): image
+            for image in images
+        }
+        fact_count = 0
+        for device in output.devices:
+            if (
+                known_device_name is not None
+                and normalize_device_name(device.device_name)
+                != normalize_device_name(known_device_name)
+            ):
+                raise BidDeviceLibraryExecutionError(
+                    BidDeviceLibraryFailureStage.VISION,
+                    "TABLE_VISION_DEVICE_SOURCE_INVALID",
+                )
+            key = normalize_device_name(device.device_name)
+            aggregate = aggregates.setdefault(
+                key,
+                _DeviceAggregate(name=known_device_name or device.device_name, first_order=first_order),
+            )
+            for fact in device.facts:
+                image = image_by_source.get(
+                    (fact.source_block_id, fact.rendered_page_number)
+                )
+                if image is None or image.source_block_id != located.block.id:
+                    raise BidDeviceLibraryExecutionError(
+                        BidDeviceLibraryFailureStage.VISION,
+                        "TABLE_VISION_FACT_SOURCE_INVALID",
+                    )
+                source_ref = TenderSourceReference(
+                    block_id=located.block.id,
+                    source_pointer=located.block.source.source_pointer,
+                    physical_page_number=image.original_page_number,
+                )
+                aggregate.source_refs.append(source_ref)
+                source_id = (
+                    f"visual:{located.block.id}:p{fact.rendered_page_number}:"
+                    f"f{fact_count}"
+                )
+                atomic_fact = AtomicFactOutput(
+                    kind=fact.kind,
+                    key_text=fact.key_text,
+                    value_text=fact.value_text,
+                    statement_text=fact.statement_text,
+                    source_ids=(source_id,),
+                )
+                aggregate.facts.append(
+                    (
+                        atomic_fact,
+                        {
+                            source_id: BidDevicePromptSource(
+                                source_id=source_id,
+                                text=fact.evidence_text,
+                                source_ref=source_ref,
+                            )
+                        },
+                    )
+                )
+                fact_count += 1
+        if fact_count == 0:
+            return 0, [REVIEW_TABLE_VISUAL_PARAMETERS_UNKNOWN], True
+        return fact_count, [], True
 
     async def _identify_keyword_table_devices(
         self,
@@ -755,6 +977,181 @@ class RunBidDeviceLibraryExtractionHandler:
             )
         return tuple(sorted(by_row.values(), key=lambda item: item.row_index)), False
 
+    async def _append_segment_facts(
+        self,
+        aggregate: _DeviceAggregate,
+        device_name: str,
+        sources: tuple[BidDevicePromptSource, ...],
+    ) -> _FactAppendResult:
+        """提取文本区间事实，并在输出截断时按完整来源行自适应缩小批次。"""
+        fact_count = 0
+        contract_rejected = False
+        output_truncated = False
+        pending_batches = list(
+            self._prompt_batches(
+                sources,
+                FACT_SYSTEM_PROMPT,
+                lambda items: build_fact_prompt(device_name, items),
+                max_items=self._fact_batch_max_fields,
+            )
+        )
+        batch_index = 0
+        while batch_index < len(pending_batches):
+            batch = pending_batches[batch_index]
+            batch_index += 1
+            try:
+                output = await self._llm.extract_segment_facts(device_name, batch)
+            except BidDeviceLLMOutputTruncatedError:
+                # 每个来源行保持原子性；只有至少两行时才可二分。单行仍超限时不读取
+                # 残缺 JSON，也不把一行文本切成无法准确回指的伪来源。
+                if len(batch) < 2:
+                    output_truncated = True
+                    continue
+                split_index = len(batch) // 2
+                pending_batches[batch_index:batch_index] = [
+                    batch[:split_index],
+                    batch[split_index:],
+                ]
+                continue
+            except ValueError:
+                # 非长度类契约错误不可通过改小批次修复；设备保持不完整，其他设备和
+                # 已验证批次仍可继续，最终由既有部分发布规则统一处理。
+                contract_rejected = True
+                continue
+            source_map = {item.source_id: item for item in batch}
+            valid_facts = self._without_device_name_only(device_name, output.facts)
+            aggregate.facts.extend((fact, source_map) for fact in valid_facts)
+            fact_count += len(valid_facts)
+        return _FactAppendResult(
+            fact_count=fact_count,
+            contract_rejected=contract_rejected,
+            output_truncated=output_truncated,
+        )
+
+    async def _append_heading_content_facts(
+        self,
+        aggregate: _DeviceAggregate,
+        device_name: str,
+        body: TenderSectionBody,
+        content_range: TenderContentRange,
+        document,
+    ) -> _FactAppendResult:
+        """按阅读顺序处理标题区间；段落与表格分别走各自的原子分批契约。"""
+        text_sources: list[BidDevicePromptSource] = []
+        fact_count = 0
+        contract_rejected = False
+        output_truncated = False
+        table_invalid = False
+        vision_used = False
+        visual_issues: list[str] = []
+
+        async def flush_text() -> None:
+            """只在表格边界或区间结束时刷新，保持相邻段落原始顺序。"""
+            nonlocal fact_count, contract_rejected, output_truncated
+            if not text_sources:
+                return
+            sources = tuple(text_sources)
+            text_sources.clear()
+            result = await self._append_segment_facts(
+                aggregate,
+                device_name,
+                sources,
+            )
+            fact_count += result.fact_count
+            contract_rejected = contract_rejected or result.contract_rejected
+            output_truncated = output_truncated or result.output_truncated
+
+        for block_position, located in enumerate(body.blocks):
+            if block_position < content_range.start_block_index:
+                continue
+            if block_position > content_range.end_block_index:
+                continue
+            if (
+                block_position == content_range.end_block_index
+                and content_range.end_line_index is None
+            ):
+                continue
+            block = located.block
+            if block.type in {
+                DocumentBlockType.PAGE_NUMBER,
+                DocumentBlockType.IMAGE,
+                DocumentBlockType.INDEX,
+            }:
+                continue
+            if block.type is DocumentBlockType.TABLE:
+                # 表格必须按逻辑数据行计字段并重复表头，不能作为一个巨大的文本来源
+                # 折叠进段落批次。先刷新此前段落，保证最终事实顺序仍与文档一致。
+                await flush_text()
+                if block_position >= content_range.end_block_index:
+                    continue
+                if TenderTableVisualRouter.requires_vision(block, document.file_format):
+                    visual_aggregates = {normalize_device_name(device_name): aggregate}
+                    visual_count, visual_issues_for_table, used = await self._append_visual_table_facts(
+                        visual_aggregates,
+                        located,
+                        document,
+                        known_device_name=device_name,
+                        first_order=aggregate.first_order,
+                    )
+                    fact_count += visual_count
+                    vision_used = vision_used or used
+                    visual_issues.extend(visual_issues_for_table)
+                    continue
+                try:
+                    grid = self._with_physical_page(
+                        TenderTableGridParser().parse(block),
+                        located.physical_page_number,
+                    )
+                except ValueError:
+                    table_invalid = True
+                    continue
+                result = await self._append_table_facts(
+                    aggregate,
+                    device_name,
+                    grid,
+                    preserve_device_row=False,
+                )
+                fact_count += result.fact_count
+                contract_rejected = contract_rejected or result.contract_rejected
+                output_truncated = output_truncated or result.output_truncated
+                continue
+            for line_index, line in enumerate(block.text.splitlines()):
+                if (
+                    block_position == content_range.start_block_index
+                    and line_index < content_range.start_line_index
+                ):
+                    continue
+                if (
+                    block_position == content_range.end_block_index
+                    and content_range.end_line_index is not None
+                    and line_index >= content_range.end_line_index
+                ):
+                    continue
+                text = line.strip()
+                if not text:
+                    continue
+                text_sources.append(
+                    BidDevicePromptSource(
+                        source_id=f"{block.id}:{line_index}",
+                        text=text,
+                        source_ref=TenderSourceReference(
+                            block_id=block.id,
+                            source_pointer=block.source.source_pointer,
+                            physical_page_number=located.physical_page_number,
+                            line_index=line_index,
+                        ),
+                    )
+                )
+        await flush_text()
+        return _FactAppendResult(
+            fact_count=fact_count,
+            contract_rejected=contract_rejected,
+            output_truncated=output_truncated,
+            table_invalid=table_invalid,
+            vision_used=vision_used,
+            visual_issues=tuple(visual_issues),
+        )
+
     async def _append_table_facts(
         self,
         aggregate: _DeviceAggregate,
@@ -762,20 +1159,41 @@ class RunBidDeviceLibraryExtractionHandler:
         grid: TenderTableGrid,
         *,
         preserve_device_row: bool,
-    ) -> _TableFactAppendResult:
+    ) -> _FactAppendResult:
         fact_count = 0
         contract_rejected = False
-        for batch in self._table_fact_batches(
-            grid,
-            device_name,
-            preserve_device_row=preserve_device_row,
-        ):
+        output_truncated = False
+        pending_batches = list(
+            self._table_fact_batches(
+                grid,
+                device_name,
+                preserve_device_row=preserve_device_row,
+            )
+        )
+        batch_index = 0
+        while batch_index < len(pending_batches):
+            batch = pending_batches[batch_index]
+            batch_index += 1
             try:
                 output = await self._llm.extract_table_facts(device_name, batch)
+            except BidDeviceLLMOutputTruncatedError:
+                # 输入字符上限不能预知模型会把一个单元格拆成多少条原子事实。仅当服务端
+                # 明确因输出额度停止时，按完整逻辑行二分当前批次，并继续沿用原表头和
+                # 兜底路径的设备行；已截断内容从未通过 JSON 校验，因此不会形成重复事实。
+                smaller_batches = self._split_truncated_table_fact_batch(
+                    batch,
+                    preserve_device_row=preserve_device_row,
+                )
+                if not smaller_batches:
+                    # 单个逻辑数据行仍超限时禁止拆单元格或猜测残缺 JSON，保留受限人工
+                    # 复核结果；这与既有“单个逻辑行不可拆分”的来源契约一致。
+                    output_truncated = True
+                    continue
+                pending_batches[batch_index:batch_index] = smaller_batches
+                continue
             except ValueError:
-                # DeepSeek 适配器只把非法 JSON、输出结构、来源 ID 和原文忠实度等
-                # 非重试契约错误暴露为 ValueError。单批拒绝后继续后续批次/设备，但最终
-                # 排除整个不完整设备，绝不把未知或模型改写内容伪装成已确认事实。
+                # 非长度类 ValueError 表示非法 JSON、输出结构，或已经耗尽三次重试的
+                # 来源 ID/原文忠实度错误。缩小输入不能修复，继续后续批次但排除设备。
                 contract_rejected = True
                 continue
             source_map = {
@@ -790,9 +1208,36 @@ class RunBidDeviceLibraryExtractionHandler:
             valid_facts = self._without_device_name_only(device_name, output.facts)
             aggregate.facts.extend((fact, source_map) for fact in valid_facts)
             fact_count += len(valid_facts)
-        return _TableFactAppendResult(
+        return _FactAppendResult(
             fact_count=fact_count,
             contract_rejected=contract_rejected,
+            output_truncated=output_truncated,
+        )
+
+    @staticmethod
+    def _split_truncated_table_fact_batch(
+        grid: TenderTableGrid,
+        *,
+        preserve_device_row: bool,
+    ) -> tuple[TenderTableGrid, TenderTableGrid] | tuple[()]:
+        """按完整数据行平分截断批次；表头及已绑定设备行在两批中重复。"""
+        fixed_row_count = 2 if preserve_device_row else 1
+        if len(grid.rows) <= fixed_row_count:
+            return ()
+        fixed_rows = grid.rows[:fixed_row_count]
+        variable_rows = grid.rows[fixed_row_count:]
+        if len(variable_rows) < 2:
+            return ()
+        split_index = len(variable_rows) // 2
+        return (
+            TenderTableGrid(
+                block_id=grid.block_id,
+                rows=(*fixed_rows, *variable_rows[:split_index]),
+            ),
+            TenderTableGrid(
+                block_id=grid.block_id,
+                rows=(*fixed_rows, *variable_rows[split_index:]),
+            ),
         )
 
     @staticmethod
@@ -811,66 +1256,28 @@ class RunBidDeviceLibraryExtractionHandler:
         )
 
     @staticmethod
-    def _segment_sources(
-        body: TenderSectionBody,
-        content_range: TenderContentRange,
-    ) -> tuple[BidDevicePromptSource, ...]:
-        result: list[BidDevicePromptSource] = []
-        for block_position, located in enumerate(body.blocks):
-            if block_position < content_range.start_block_index:
-                continue
-            if block_position > content_range.end_block_index:
-                continue
-            if (
-                block_position == content_range.end_block_index
-                and content_range.end_line_index is None
-            ):
-                continue
-            block = located.block
-            if block.type in {DocumentBlockType.PAGE_NUMBER, DocumentBlockType.IMAGE, DocumentBlockType.INDEX}:
-                continue
-            if block.type is DocumentBlockType.TABLE:
-                if block_position < content_range.end_block_index:
-                    grid = TenderTableGridParser().parse(block)
-                    result.append(
-                        BidDevicePromptSource(
-                            source_id=f"{block.id}:table",
-                            text=TenderTableMarkdownSerializer().serialize(grid),
-                            source_ref=TenderSourceReference(
-                                block_id=block.id,
-                                source_pointer=block.source.source_pointer,
-                                physical_page_number=located.physical_page_number,
-                            ),
-                        )
+    def _with_physical_page(
+        grid: TenderTableGrid,
+        physical_page_number: int | None,
+    ) -> TenderTableGrid:
+        """补齐标题区间表格单元格页码，同时保持原始单元格 ID 与定位不变。"""
+        return TenderTableGrid(
+            block_id=grid.block_id,
+            rows=tuple(
+                tuple(
+                    replace(
+                        cell,
+                        source_ref=cell.source_ref.model_copy(
+                            update={
+                                "physical_page_number": physical_page_number,
+                            }
+                        ),
                     )
-                continue
-            for line_index, line in enumerate(block.text.splitlines()):
-                if (
-                    block_position == content_range.start_block_index
-                    and line_index < content_range.start_line_index
-                ):
-                    continue
-                if (
-                    block_position == content_range.end_block_index
-                    and content_range.end_line_index is not None
-                    and line_index >= content_range.end_line_index
-                ):
-                    continue
-                text = line.strip()
-                if text:
-                    result.append(
-                        BidDevicePromptSource(
-                            source_id=f"{block.id}:{line_index}",
-                            text=text,
-                            source_ref=TenderSourceReference(
-                                block_id=block.id,
-                                source_pointer=block.source.source_pointer,
-                                physical_page_number=located.physical_page_number,
-                                line_index=line_index,
-                            ),
-                        )
-                    )
-        return tuple(result)
+                    for cell in row
+                )
+                for row in grid.rows
+            ),
+        )
 
     def _build_bundles(self, extraction_id, aggregates, path):
         bundles: list[TenderDeviceBundle] = []
@@ -881,7 +1288,11 @@ class RunBidDeviceLibraryExtractionHandler:
         for device_sequence, aggregate in enumerate(valid, start=1):
             device_id = uuid4()
             facts: list[TenderDeviceFact] = []
-            for sequence, (fact, source_map) in enumerate(aggregate.facts, start=1):
+            # 表头和设备名上下文会在多个批次中重复，模型可能据此返回完全相同的
+            # 事实。只在内容与完整来源 ID 集合都一致时去重，避免误删同键异值或
+            # 来自文档不同位置的重复要求。
+            deduplicated_facts = self._deduplicate_facts(aggregate.facts)
+            for sequence, (fact, source_map) in enumerate(deduplicated_facts, start=1):
                 refs = tuple(source_map[source_id].source_ref for source_id in fact.source_ids)
                 facts.append(
                     TenderDeviceFact(
@@ -934,7 +1345,15 @@ class RunBidDeviceLibraryExtractionHandler:
                 result.append(ref)
         return result
 
-    def _prompt_batches(self, items, system_prompt, build_user_prompt):
+    def _prompt_batches(
+        self,
+        items,
+        system_prompt,
+        build_user_prompt,
+        *,
+        max_items: int | None = None,
+    ):
+        """按完整来源单位和完整序列化字符双阈值分批，任一阈值先到即刷新。"""
         batches = []
         current = []
         for item in items:
@@ -945,7 +1364,13 @@ class RunBidDeviceLibraryExtractionHandler:
             )
             if not current and proposed_size > self._prompt_batch_characters:
                 raise ValueError("single bid device prompt item exceeds configured limit")
-            if current and proposed_size > self._prompt_batch_characters:
+            item_limit_reached = (
+                max_items is not None and len(current) >= max_items
+            )
+            if current and (
+                item_limit_reached
+                or proposed_size > self._prompt_batch_characters
+            ):
                 batches.append(tuple(current))
                 current = [item]
                 single_size = serialized_prompt_character_count(
@@ -998,7 +1423,13 @@ class RunBidDeviceLibraryExtractionHandler:
             proposed_rows = (*fixed_rows, *current_rows, row)
             if not current_rows and prompt_size(proposed_rows) > self._prompt_batch_characters:
                 raise ValueError("single table row exceeds configured prompt limit")
-            if current_rows and prompt_size(proposed_rows) > self._prompt_batch_characters:
+            field_limit_reached = (
+                len(current_rows) >= self._fact_batch_max_fields
+            )
+            if current_rows and (
+                field_limit_reached
+                or prompt_size(proposed_rows) > self._prompt_batch_characters
+            ):
                 batches.append(
                     TenderTableGrid(
                         block_id=grid.block_id,
@@ -1018,6 +1449,31 @@ class RunBidDeviceLibraryExtractionHandler:
                 )
             )
         return tuple(batches)
+
+    @staticmethod
+    def _deduplicate_facts(
+        facts: list[
+            tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]
+        ],
+    ) -> list[tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]]:
+        """按事实原文与排序后的完整来源 ID 精确去重，并保留首次出现顺序。"""
+        result: list[
+            tuple[AtomicFactOutput, dict[str, BidDevicePromptSource]]
+        ] = []
+        seen: set[tuple[object, ...]] = set()
+        for fact, source_map in facts:
+            key = (
+                fact.kind,
+                fact.key_text,
+                fact.value_text,
+                fact.statement_text,
+                tuple(sorted(fact.source_ids)),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append((fact, source_map))
+        return result
 
     async def _finalize_review(self, extraction, worker_id, generation, path, issues, devices):
         return await self._library_repository.require_human_review(

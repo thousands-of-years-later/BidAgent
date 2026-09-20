@@ -5,6 +5,7 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
+from app.application.ports.bid_table_vision import TableVisualRenderError
 from app.business.bid_parsing.tender_device_library import (
     LocatedDocumentBlock,
     TenderTableFragment,
@@ -16,7 +17,10 @@ from app.domain.document_ir import (
     DocumentBlockSource,
     DocumentBlockType,
 )
-from app.infrastructure.parsing.pdfium_table_renderer import PdfiumTenderTableRenderer
+from app.infrastructure.parsing.pdfium_table_renderer import (
+    PdfiumIsolatedTableRenderer,
+    PdfiumTenderTableRenderer,
+)
 
 
 def _pdf_bytes() -> BytesIO:
@@ -143,3 +147,52 @@ def test_renderer_returns_one_complete_image_per_cross_page_fragment() -> None:
         "table-2",
     )
     assert tuple(item.physical_page_number for item in rendered) == (1, 2)
+
+
+def test_pdf_visual_renderer_crops_table_without_a_text_grid() -> None:
+    located = _group().fragments[0].located
+    located = LocatedDocumentBlock(
+        order=located.order,
+        physical_page_number=located.physical_page_number,
+        block=located.block.model_copy(update={"text": ""}),
+    )
+
+    image = PdfiumTenderTableRenderer(render_dpi=72).render_visual_block(
+        _pdf_bytes(), located
+    )
+
+    assert image.source_block_id == "table-1"
+    assert image.original_page_number == 1
+    assert image.rendered_page_number == 1
+    with Image.open(BytesIO(image.png_bytes)) as crop:
+        assert crop.format == "PNG"
+
+
+def test_isolated_docx_pdf_renderer_returns_every_page_without_original_page_number() -> None:
+    images = PdfiumIsolatedTableRenderer(render_dpi=72).render(
+        _two_page_pdf_bytes().getvalue(), source_block_id="docx-table"
+    )
+
+    assert tuple(image.rendered_page_number for image in images) == (1, 2)
+    assert all(image.original_page_number is None for image in images)
+    assert all(image.source_block_id == "docx-table" for image in images)
+
+
+def test_visual_renderer_separates_unrenderable_pdf_from_invalid_table_location() -> None:
+    located = _group().fragments[0].located
+    with pytest.raises(TableVisualRenderError):
+        PdfiumTenderTableRenderer().render_visual_block(BytesIO(b"broken PDF"), located)
+    with pytest.raises(ValueError, match="bbox"):
+        PdfiumTenderTableRenderer().render_visual_block(
+            _pdf_bytes(),
+            LocatedDocumentBlock(
+                order=located.order,
+                physical_page_number=located.physical_page_number,
+                block=located.block.model_copy(update={"bbox": None}),
+            ),
+        )
+
+
+def test_isolated_pdf_renderer_reports_corrupt_pdf_as_technical_failure() -> None:
+    with pytest.raises(TableVisualRenderError):
+        PdfiumIsolatedTableRenderer().render(b"broken PDF", source_block_id="docx-table")

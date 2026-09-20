@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from http import HTTPStatus
 from typing import TypeVar
 
@@ -34,12 +35,17 @@ from app.agents.bid_device_library_prompts import (
     build_table_fact_prompt,
     build_device_parameter_title_prompt,
     serialized_prompt_character_count,
+    table_prompt_cells,
 )
-from app.application.ports.bid_device_library_llm import BidDevicePromptSource
+from app.application.ports.bid_device_library_llm import (
+    BidDeviceLLMOutputTruncatedError,
+    BidDevicePromptSource,
+)
 from app.business.bid_parsing.tender_device_library import (
     TenderCandidateLine,
     TenderTableCell,
     TenderTableGrid,
+    TenderSourceFidelityError,
     TenderSourceFidelityValidator,
 )
 from app.shared.constants import (
@@ -48,6 +54,7 @@ from app.shared.constants import (
     DEFAULT_DEEPSEEK_MAX_RETRIES,
     DEFAULT_DEEPSEEK_RETRY_BACKOFF_SECONDS,
     DEFAULT_DEEPSEEK_TIMEOUT_SECONDS,
+    MAX_BID_DEVICE_SOURCE_FIDELITY_RETRIES,
 )
 
 
@@ -105,20 +112,25 @@ class DeepSeekBidDeviceLibraryLLM:
     ) -> DeviceLineIdentificationOutput:
         if not lines:
             raise ValueError("candidate lines must not be empty")
-        output = await self._request(
+        expected = {line.line_id: line for line in lines}
+
+        def validate_source(output: DeviceLineIdentificationOutput) -> None:
+            actual = [item.line_id for item in output.lines]
+            if len(actual) != len(expected) or set(actual) != set(expected):
+                raise ValueError("LLM must return every input line exactly once")
+            for item in output.lines:
+                source_text = expected[item.line_id].text
+                if any(name not in source_text for name in item.device_names):
+                    raise TenderSourceFidelityError(
+                        "device name must occur in its source line"
+                    )
+
+        return await self._request_with_source_fidelity_validation(
             IDENTIFY_SYSTEM_PROMPT,
             build_identify_prompt(lines),
             DeviceLineIdentificationOutput,
+            validate_source,
         )
-        expected = {line.line_id: line for line in lines}
-        actual = [item.line_id for item in output.lines]
-        if len(actual) != len(expected) or set(actual) != set(expected):
-            raise ValueError("LLM must return every input line exactly once")
-        for item in output.lines:
-            source_text = expected[item.line_id].text
-            if any(name not in source_text for name in item.device_names):
-                raise ValueError("device name must occur in its source line")
-        return output
 
     async def identify_device_parameter_titles(
         self,
@@ -126,36 +138,42 @@ class DeepSeekBidDeviceLibraryLLM:
     ) -> DeviceLineIdentificationOutput:
         if not titles:
             raise ValueError("device parameter titles must not be empty")
-        output = await self._request(
+        expected = {title.line_id: title for title in titles}
+
+        def validate_source(output: DeviceLineIdentificationOutput) -> None:
+            actual = [item.line_id for item in output.lines]
+            if len(actual) != len(expected) or set(actual) != set(expected):
+                raise ValueError("LLM must return every input title exactly once")
+            for item in output.lines:
+                source_text = expected[item.line_id].text
+                if any(name not in source_text for name in item.device_names):
+                    raise TenderSourceFidelityError(
+                        "device name must occur in its source title"
+                    )
+
+        return await self._request_with_source_fidelity_validation(
             DEVICE_PARAMETER_TITLE_SYSTEM_PROMPT,
             build_device_parameter_title_prompt(titles),
             DeviceLineIdentificationOutput,
+            validate_source,
         )
-        expected = {title.line_id: title for title in titles}
-        actual = [item.line_id for item in output.lines]
-        if len(actual) != len(expected) or set(actual) != set(expected):
-            raise ValueError("LLM must return every input title exactly once")
-        for item in output.lines:
-            source_text = expected[item.line_id].text
-            if any(name not in source_text for name in item.device_names):
-                raise ValueError("device name must occur in its source title")
-        return output
 
     async def extract_segment_facts(
         self,
         device_name: str,
         items: tuple[BidDevicePromptSource, ...],
     ) -> SegmentFactExtractionOutput:
-        output = await self._request(
+        sources = {item.source_id: item.text for item in items}
+
+        def validate_source(output: SegmentFactExtractionOutput) -> None:
+            TenderSourceFidelityValidator.validate_facts(output.facts, sources)
+
+        return await self._request_with_source_fidelity_validation(
             FACT_SYSTEM_PROMPT,
             build_fact_prompt(device_name, items),
             SegmentFactExtractionOutput,
+            validate_source,
         )
-        TenderSourceFidelityValidator.validate_facts(
-            output.facts,
-            {item.source_id: item.text for item in items},
-        )
-        return output
 
     async def classify_table_header(
         self, grid: TenderTableGrid
@@ -189,24 +207,32 @@ class DeepSeekBidDeviceLibraryLLM:
         self,
         grid: TenderTableGrid,
     ) -> TableDeviceNameExtractionOutput:
-        output = await self._request(
+        # 来源白名单必须与 Prompt 中实际外发的去重投影完全一致；原始网格里被折叠的
+        # 重复格虽然仍用于本地追溯，但其 ID 没有发送给模型，不能接受模型猜测引用。
+        cells = table_prompt_cells(grid)
+        source_texts = {cell_id: cell.text for cell_id, cell in cells.items()}
+
+        def validate_source(output: TableDeviceNameExtractionOutput) -> None:
+            for device in output.devices:
+                TenderSourceFidelityValidator.validate_device_name(
+                    device.device_name,
+                    device.source_cell_ids,
+                    source_texts,
+                )
+                if any(
+                    cells[cell_id].row != device.row_index
+                    for cell_id in device.source_cell_ids
+                ):
+                    raise TenderSourceFidelityError(
+                        "device row index does not match its source cells"
+                    )
+
+        return await self._request_with_source_fidelity_validation(
             TABLE_DEVICE_NAME_SYSTEM_PROMPT,
             build_table_device_name_prompt(grid),
             TableDeviceNameExtractionOutput,
+            validate_source,
         )
-        cells = {cell.cell_id: cell for row in grid.rows for cell in row}
-        for device in output.devices:
-            TenderSourceFidelityValidator.validate_device_name(
-                device.device_name,
-                device.source_cell_ids,
-                {cell_id: cell.text for cell_id, cell in cells.items()},
-            )
-            if any(
-                cells[cell_id].row != device.row_index
-                for cell_id in device.source_cell_ids
-            ):
-                raise ValueError("device row index does not match its source cells")
-        return output
 
     async def identify_table_device_name_cells(
         self,
@@ -214,40 +240,66 @@ class DeepSeekBidDeviceLibraryLLM:
     ) -> TableDeviceCellIdentificationOutput:
         if not cells:
             raise ValueError("keyword device cells must not be empty")
-        output = await self._request(
+        expected = {cell.cell_id: cell for cell in cells}
+
+        def validate_source(output: TableDeviceCellIdentificationOutput) -> None:
+            actual = [item.cell_id for item in output.cells]
+            if len(actual) != len(expected) or set(actual) != set(expected):
+                raise ValueError("LLM must return every input cell exactly once")
+            for item in output.cells:
+                source_text = expected[item.cell_id].text
+                if any(name not in source_text for name in item.device_names):
+                    raise TenderSourceFidelityError(
+                        "device name must occur in its source cell"
+                    )
+
+        return await self._request_with_source_fidelity_validation(
             TABLE_DEVICE_CELL_SYSTEM_PROMPT,
             build_table_device_cell_prompt(cells),
             TableDeviceCellIdentificationOutput,
+            validate_source,
         )
-        expected = {cell.cell_id: cell for cell in cells}
-        actual = [item.cell_id for item in output.cells]
-        if len(actual) != len(expected) or set(actual) != set(expected):
-            raise ValueError("LLM must return every input cell exactly once")
-        for item in output.cells:
-            source_text = expected[item.cell_id].text
-            if any(name not in source_text for name in item.device_names):
-                raise ValueError("device name must occur in its source cell")
-        return output
 
     async def extract_table_facts(
         self,
         device_name: str,
         grid: TenderTableGrid,
     ) -> SegmentFactExtractionOutput:
-        output = await self._request(
+        sources = {
+            cell_id: cell.text for cell_id, cell in table_prompt_cells(grid).items()
+        }
+
+        def validate_source(output: SegmentFactExtractionOutput) -> None:
+            TenderSourceFidelityValidator.validate_facts(output.facts, sources)
+
+        return await self._request_with_source_fidelity_validation(
             TABLE_FACT_SYSTEM_PROMPT,
             build_table_fact_prompt(device_name, grid),
             SegmentFactExtractionOutput,
+            validate_source,
         )
-        TenderSourceFidelityValidator.validate_facts(
-            output.facts,
-            {
-                cell.cell_id: cell.text
-                for row in grid.rows
-                for cell in row
-            },
-        )
-        return output
+
+    async def _request_with_source_fidelity_validation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        output_type: type[OutputModel],
+        validate_source: Callable[[OutputModel], None],
+    ) -> OutputModel:
+        """对来源白名单或逐字原文错误执行独立且有上限的重新请求。"""
+        for attempt in range(MAX_BID_DEVICE_SOURCE_FIDELITY_RETRIES + 1):
+            output = await self._request(system_prompt, user_prompt, output_type)
+            try:
+                validate_source(output)
+            except TenderSourceFidelityError:
+                if attempt >= MAX_BID_DEVICE_SOURCE_FIDELITY_RETRIES:
+                    raise
+                await asyncio.sleep(
+                    self._retry_backoff_seconds * (RETRY_BACKOFF_BASE**attempt)
+                )
+            else:
+                return output
+        raise RuntimeError("source fidelity retry loop ended without a result")
 
     async def _request(
         self,
@@ -280,7 +332,8 @@ class DeepSeekBidDeviceLibraryLLM:
             else:
                 if response.status_code not in RETRYABLE_STATUS_CODES:
                     response.raise_for_status()
-                    # JSON/基数/原文契约错误不可通过重试修复，必须立即抛出。
+                    # JSON、字段和基数契约错误立即抛出；来源忠实度由外层专用预算
+                    # 重新请求，避免把所有 ValueError 都误判成可恢复语义错误。
                     return self._parse(response, output_type)
                 last_error = httpx.HTTPStatusError(
                     "retryable DeepSeek response",
@@ -301,7 +354,11 @@ class DeepSeekBidDeviceLibraryLLM:
             body = response.json()
             choice = body["choices"][0]
             if choice.get("finish_reason") == "length":
-                raise ValueError("LLM JSON output was truncated")
+                # 只有服务端明确声明因长度停止时才暴露可细分异常。普通非法 JSON 仍是
+                # 不可重试的契约错误，不能借细分批次掩盖模型响应格式问题。
+                raise BidDeviceLLMOutputTruncatedError(
+                    "LLM JSON output was truncated"
+                )
             content = choice["message"]["content"]
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("LLM returned empty JSON content")

@@ -15,6 +15,7 @@ from app.agents.bid_device_library_prompts import (
     TABLE_DEVICE_NAME_SYSTEM_PROMPT,
     TABLE_FACT_SYSTEM_PROMPT,
     build_fact_prompt,
+    build_cross_reference_prompt,
     build_device_parameter_title_prompt,
     build_header_prompt,
     build_table_device_name_prompt,
@@ -35,11 +36,12 @@ from app.domain.document_ir import DocumentBlock, DocumentBlockSource, DocumentB
 
 
 ROOT_OBJECT_PROMPT_VERSION = "2.0"
-KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.0"
-TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.1"
+KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.1"
+TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.2"
 HEADER_DECISION_PROMPT_VERSION = "2.2"
-SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.3"
-TABLE_FACT_BINDING_PROMPT_VERSION = "2.3"
+SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.4"
+TABLE_FACT_BINDING_PROMPT_VERSION = "2.5"
+TABLE_PARAMETER_VISION_PROMPT_VERSION = "1.0"
 ROOT_OBJECT_REQUIREMENT = "输出根对象必须严格为"
 ROOT_ARRAY_PROHIBITION = "不得直接输出根数组"
 TARGET_DEVICE_NAME = "消化内镜洗消机"
@@ -56,6 +58,7 @@ def test_all_device_library_prompt_versions_record_contract_upgrade() -> None:
         "cross_reference": SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION,
         "table_device_keyword": TABLE_GRID_NORMALIZATION_PROMPT_VERSION,
         "table_device_vision": ROOT_OBJECT_PROMPT_VERSION,
+        "table_parameter_vision": TABLE_PARAMETER_VISION_PROMPT_VERSION,
         "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
     }
     assert DEVICE_PARAMETER_PROMPT_VERSIONS == {
@@ -98,11 +101,6 @@ def test_device_parameter_title_prompt_is_title_only_and_source_faithful() -> No
             '{"lines":[]}',
         ),
         (
-            FACT_SYSTEM_PROMPT,
-            '{"facts":[{"kind":',
-            '{"facts":[]}',
-        ),
-        (
             HEADER_SYSTEM_PROMPT,
             '{"verdict":"CONTAINS_PARAMETERS"}',
             '{"verdict":"UNKNOWN"}',
@@ -117,19 +115,12 @@ def test_device_parameter_title_prompt_is_title_only_and_source_faithful() -> No
             '{"devices":[{"device_name":',
             '{"devices":[]}',
         ),
-        (
-            TABLE_FACT_SYSTEM_PROMPT,
-            '{"facts":[{"kind":',
-            '{"facts":[]}',
-        ),
     ),
     ids=(
         "identify-lines",
-        "extract-facts",
         "assess-header",
         "assess-cross-reference",
         "extract-table-devices",
-        "extract-table-facts",
     ),
 )
 def test_each_prompt_explicitly_defines_root_object_contract(
@@ -137,11 +128,28 @@ def test_each_prompt_explicitly_defines_root_object_contract(
     root_shape: str,
     empty_shape: str,
 ) -> None:
-    """外发提示词必须消除“模型直接返回数组”的歧义，并覆盖空结果边界。"""
+    """允许空结果的操作必须明确根对象及对应空结果边界。"""
     assert ROOT_OBJECT_REQUIREMENT in system_prompt
     assert ROOT_ARRAY_PROHIBITION in system_prompt
     assert root_shape in system_prompt
     assert empty_shape in system_prompt
+
+
+@pytest.mark.parametrize(
+    "system_prompt",
+    (FACT_SYSTEM_PROMPT, TABLE_FACT_SYSTEM_PROMPT),
+    ids=("segment-facts", "table-facts"),
+)
+def test_fact_prompts_require_nonempty_root_object_output(
+    system_prompt: str,
+) -> None:
+    """事实证据域保证包含参数，提示词不得再允许模型返回空数组。"""
+    assert ROOT_OBJECT_REQUIREMENT in system_prompt
+    assert ROOT_ARRAY_PROHIBITION in system_prompt
+    assert '{"facts":[{"kind":' in system_prompt
+    assert "输入证据保证包含目标设备参数" in system_prompt
+    assert "facts 不得为空" in system_prompt
+    assert '{"facts":[]}' not in system_prompt
 
 
 def test_keyword_device_prompt_contains_only_selected_cells() -> None:
@@ -163,10 +171,9 @@ def test_keyword_device_prompt_contains_only_selected_cells() -> None:
 
     assert payload == {
         "control": {"operation": "identify_device_names_from_keyword_cells"},
-        "evidence_cells": [
-            {"cell_id": "table:r1c0", "text": "设备名称：监护仪"}
-        ],
+        "cells": [["table:r1c0", "设备名称：监护仪"]],
     }
+    assert "evidence_cells" not in payload
     assert "table_markdown" not in payload
     assert "输入 cell_id 原值" in TABLE_DEVICE_CELL_SYSTEM_PROMPT
 
@@ -236,7 +243,7 @@ def test_table_fact_prompt_forbids_dropping_numbered_item_prefixes() -> None:
     ("system_prompt", "evidence_path"),
     (
         (FACT_SYSTEM_PROMPT, "evidence_sources 数组元素的 text 值"),
-        (TABLE_FACT_SYSTEM_PROMPT, "evidence_cells 数组中单元格的 text 值"),
+        (TABLE_FACT_SYSTEM_PROMPT, "table_rows 中每个 [cell_id,text] 的 text 值"),
     ),
     ids=("segment-evidence", "table-evidence"),
 )
@@ -291,8 +298,8 @@ def test_fact_user_prompt_is_pure_json_with_separate_control_and_evidence() -> N
     }
 
 
-def test_table_fact_user_prompt_contains_markdown_and_flat_evidence_cells() -> None:
-    """表格事实接收 Markdown，同时用独立单元格白名单保持来源可审计。"""
+def test_table_fact_user_prompt_contains_each_cell_once_in_compact_rows() -> None:
+    """表格事实只发送一份原文，二维位置和 cell_id 共同维持可审计来源。"""
     source_ref = TenderSourceReference(
         block_id="table-1",
         source_pointer="/word/document.xml/table[1]",
@@ -309,22 +316,78 @@ def test_table_fact_user_prompt_contains_markdown_and_flat_evidence_cells() -> N
 
     payload = json.loads(build_table_fact_prompt(TARGET_DEVICE_NAME, grid))
 
+    expected_control = {
+        "operation": "extract_device_facts",
+        "target_device_name": TARGET_DEVICE_NAME,
+        "target_binding_confirmed": True,
+    }
     assert payload == {
         "control": {
-            "operation": "extract_device_facts",
-            "target_device_name": TARGET_DEVICE_NAME,
-            "target_binding_confirmed": True,
+            **expected_control,
         },
-        "table_markdown": f"| {SOURCE_TEXT} |\n| --- |",
-        "evidence_cells": [
-            {
-                "cell_id": cell.cell_id,
-                "row_index": 0,
-                "column_index": 0,
-                "text": SOURCE_TEXT,
-            }
-        ],
+        "table_rows": [[[cell.cell_id, SOURCE_TEXT]]],
     }
+    compact_prompt = build_table_fact_prompt(TARGET_DEVICE_NAME, grid)
+    legacy_prompt = json.dumps(
+        {
+            "control": expected_control,
+            "table_markdown": f"| {SOURCE_TEXT} |\n| --- |",
+            "evidence_cells": [
+                {
+                    "cell_id": cell.cell_id,
+                    "row_index": cell.row,
+                    "column_index": cell.column,
+                    "text": cell.text,
+                }
+            ],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert compact_prompt.count(SOURCE_TEXT) == 1
+    assert len(compact_prompt) < len(legacy_prompt)
+    assert "evidence_cells" not in payload
+    assert "table_markdown" not in payload
+
+
+@pytest.mark.parametrize(
+    "builder",
+    (
+        build_table_device_name_prompt,
+        lambda grid: build_table_fact_prompt(TARGET_DEVICE_NAME, grid),
+    ),
+    ids=("device-names", "table-facts"),
+)
+def test_compact_table_prompts_reject_empty_grids(builder) -> None:
+    """紧凑结构不能把非法空网格悄悄变成一次无证据远程请求。"""
+    with pytest.raises(ValueError, match="empty table"):
+        builder(TenderTableGrid(block_id="empty-table", rows=()))
+
+
+def test_compact_table_rows_preserve_raw_special_characters() -> None:
+    """JSON 表格证据不得像 Markdown 一样转义竖线或把换行改写成标签。"""
+    source_ref = TenderSourceReference(
+        block_id="table-special",
+        source_pointer="/word/document.xml/table[2]",
+    )
+    raw_text = "接口 A|B\n精度≥99%"
+    cell = TenderTableCell(
+        cell_id="table-special:r0c0",
+        row=0,
+        column=0,
+        text=raw_text,
+        source_ref=source_ref,
+        origin_cell_id="table-special:r0c0",
+    )
+
+    payload = json.loads(
+        build_table_fact_prompt(
+            TARGET_DEVICE_NAME,
+            TenderTableGrid(block_id="table-special", rows=((cell,),)),
+        )
+    )
+
+    assert payload["table_rows"] == [[[cell.cell_id, raw_text]]]
 
 
 def test_header_prompt_contains_only_control_and_markdown() -> None:
@@ -351,8 +414,8 @@ def test_header_prompt_contains_only_control_and_markdown() -> None:
     }
 
 
-def test_pdf_prompt_collapses_repeated_visual_cells_in_markdown_and_evidence() -> None:
-    """外发 Markdown 和证据白名单必须共用去重视图，避免同一参数重复占用 Token。"""
+def test_pdf_prompt_collapses_repeated_visual_cells_in_compact_rows() -> None:
+    """紧凑表格使用既有去重投影，同一视觉参数只占用一次 Prompt。"""
     parameter = "否允许进口：否具体技术(参数)要求机架孔径≥70cm"
     parameter_with_space = "否允许进口：否具体技术(参数)要 求机架孔径≥70cm"
     block = DocumentBlock(
@@ -374,19 +437,20 @@ def test_pdf_prompt_collapses_repeated_visual_cells_in_markdown_and_evidence() -
 
     payload = json.loads(build_table_fact_prompt("螺旋CT", grid))
 
-    assert payload["table_markdown"] == (
-        f"| 参数性质 | 序号 | {parameter} |\n"
-        "| --- | --- | --- |\n"
-        f"|  | 1 | {parameter} |"
-    )
-    assert [cell["cell_id"] for cell in payload["evidence_cells"]] == [
-        "pdf-table:r0c0",
-        "pdf-table:r0c2",
-        "pdf-table:r0c3",
-        "pdf-table:r1c0",
-        "pdf-table:r1c2",
-        "pdf-table:r1c3",
+    assert payload["table_rows"] == [
+        [
+            ["pdf-table:r0c0", "参数性质"],
+            ["pdf-table:r0c2", "序号"],
+            ["pdf-table:r0c3", parameter],
+        ],
+        [
+            ["pdf-table:r1c0", ""],
+            ["pdf-table:r1c2", "1"],
+            ["pdf-table:r1c3", parameter],
+        ],
     ]
+    assert "evidence_cells" not in payload
+    assert "table_markdown" not in payload
 
 
 def test_verdict_prompts_list_every_allowed_enum_value() -> None:
@@ -399,7 +463,7 @@ def test_verdict_prompts_list_every_allowed_enum_value() -> None:
     assert "UNKNOWN" not in CROSS_REFERENCE_SYSTEM_PROMPT
 
 
-def test_markdown_table_prompts_include_markdown_and_cell_whitelist() -> None:
+def test_source_bearing_table_prompts_use_only_compact_rows() -> None:
     source_ref = TenderSourceReference(
         block_id="table-1",
         source_pointer="/word/document.xml/table[1]",
@@ -426,16 +490,45 @@ def test_markdown_table_prompts_include_markdown_and_cell_whitelist() -> None:
     facts_payload = json.loads(build_table_fact_prompt("监护仪", grid))
 
     assert names_payload["control"] == {"operation": "identify_device_names"}
-    assert names_payload["table_markdown"].startswith("| 设备 |")
-    assert names_payload["evidence_cells"][1]["cell_id"] == device.cell_id
+    assert names_payload["table_rows"] == [
+        [[header.cell_id, header.text]],
+        [[device.cell_id, device.text]],
+    ]
     assert facts_payload["control"] == {
         "operation": "extract_device_facts",
         "target_device_name": "监护仪",
         "target_binding_confirmed": True,
     }
-    assert "table_markdown" in facts_payload
-    assert "Markdown" in TABLE_DEVICE_NAME_SYSTEM_PROMPT
-    assert "Markdown" in TABLE_FACT_SYSTEM_PROMPT
+    assert facts_payload["table_rows"] == names_payload["table_rows"]
+    for payload in (names_payload, facts_payload):
+        assert "evidence_cells" not in payload
+        assert "table_markdown" not in payload
+    assert "table_rows" in TABLE_DEVICE_NAME_SYSTEM_PROMPT
+    assert "table_rows" in TABLE_FACT_SYSTEM_PROMPT
+
+
+def test_cross_reference_prompt_keeps_markdown_without_evidence_cells() -> None:
+    """二态交叉引用不返回来源 ID，不应发送重复证据数组。"""
+    source_ref = TenderSourceReference(
+        block_id="table-1",
+        source_pointer="/word/document.xml/table[1]",
+    )
+    cell = TenderTableCell(
+        cell_id="table-1:r1c0",
+        row=1,
+        column=0,
+        text="详见第三章",
+        source_ref=source_ref,
+        origin_cell_id="table-1:r1c0",
+    )
+
+    payload = json.loads(build_cross_reference_prompt((cell,)))
+
+    assert payload == {
+        "control": {"operation": "detect_cross_reference"},
+        "table_markdown": "| 详见第三章 |\n| --- |",
+    }
+    assert "evidence_cells" not in payload
 
 
 def test_table_fact_prompt_does_not_require_the_bound_device_name_inside_table() -> None:

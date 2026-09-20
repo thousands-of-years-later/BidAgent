@@ -9,6 +9,8 @@ from app.api.product import router as product_router
 from app.api.product_scope import router as product_scope_router
 from app.api.product_model_scope import router as product_model_scope_router
 from app.api.product_category_classification import router as product_category_classification_router
+from app.api.bid_device_category_classification import router as bid_device_category_classification_router
+from app.api.bid_device_product_compliance import router as bid_device_product_compliance_router
 from app.application.classify_product_document_scope import (
     ProductDocumentNotFoundError,
     ProductScopeAnalysisNotFoundError,
@@ -34,6 +36,12 @@ from app.shared.exceptions import (
     InvalidProductCategoryReviewError,
     ProductCategoryClassificationConflictError,
     ProductCategoryClassificationNotFoundError,
+    BidDeviceCategoryClassificationConflictError,
+    BidDeviceCategoryClassificationNotFoundError,
+    BidDeviceProductComplianceConflictError,
+    BidDeviceProductComplianceNotFoundError,
+    InvalidBidDeviceProductComplianceError,
+    InvalidBidDeviceCategoryReviewError,
     ObjectStorageUnavailableError,
     PersistenceError,
     ProductScopeAnalysisConflictError,
@@ -59,6 +67,8 @@ def create_app() -> FastAPI:
     app.include_router(product_scope_router, prefix="/api/v1")
     app.include_router(product_model_scope_router, prefix="/api/v1")
     app.include_router(product_category_classification_router, prefix="/api/v1")
+    app.include_router(bid_device_category_classification_router, prefix="/api/v1")
+    app.include_router(bid_device_product_compliance_router, prefix="/api/v1")
     _register_exception_handlers(app)
 
     @app.get(SCALAR_ROUTE_PATH, include_in_schema=False)
@@ -115,6 +125,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | BidDocumentNotFoundError
             | BidDocumentSectionAnalysisNotFoundError
             | BidDeviceLibraryNotFoundError
+            | BidDeviceCategoryClassificationNotFoundError
+            | BidDeviceProductComplianceNotFoundError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -133,6 +145,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
             | InvalidProductCategoryReviewError
             | BidDocumentSectionAnalysisConflictError
             | BidDeviceLibraryConflictError
+            | BidDeviceCategoryClassificationConflictError
+            | InvalidBidDeviceCategoryReviewError
+            | BidDeviceProductComplianceConflictError
+            | InvalidBidDeviceProductComplianceError
         ),
     ) -> JSONResponse:
         return JSONResponse(
@@ -155,6 +171,14 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(BidDocumentNotFoundError, not_found_handler)
     app.add_exception_handler(BidDocumentSectionAnalysisNotFoundError, not_found_handler)
     app.add_exception_handler(BidDeviceLibraryNotFoundError, not_found_handler)
+    app.add_exception_handler(
+        BidDeviceCategoryClassificationNotFoundError,
+        not_found_handler,
+    )
+    app.add_exception_handler(
+        BidDeviceProductComplianceNotFoundError,
+        not_found_handler,
+    )
     app.add_exception_handler(ProductScopeAnalysisConflictError, analysis_conflict_handler)
     app.add_exception_handler(
         ProductModelScopeAnalysisConflictError,
@@ -172,6 +196,22 @@ def _register_exception_handlers(app: FastAPI) -> None:
         analysis_conflict_handler,
     )
     app.add_exception_handler(BidDeviceLibraryConflictError, analysis_conflict_handler)
+    app.add_exception_handler(
+        BidDeviceCategoryClassificationConflictError,
+        analysis_conflict_handler,
+    )
+    app.add_exception_handler(
+        InvalidBidDeviceCategoryReviewError,
+        analysis_conflict_handler,
+    )
+    app.add_exception_handler(
+        BidDeviceProductComplianceConflictError,
+        analysis_conflict_handler,
+    )
+    app.add_exception_handler(
+        InvalidBidDeviceProductComplianceError,
+        analysis_conflict_handler,
+    )
 
 
 app = create_app()

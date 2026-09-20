@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.application.ports.bid_device_library_repository import TenderDeviceBundle
@@ -21,6 +21,12 @@ from app.domain.bid_device_library import (
     TenderDeviceFact,
     TenderSourceReference,
 )
+from app.domain.bid_device_category_classification import (
+    BidDeviceCategoryClassificationStatus,
+)
+from app.infrastructure.db.models.bid_device_category_classification import (
+    BidDeviceCategoryClassificationAnalysisModel,
+)
 from app.infrastructure.db.models.bid_device_library import (
     BidDeviceLibraryExtractionModel,
 )
@@ -30,6 +36,9 @@ from app.infrastructure.db.models.bid_document_section import (
 )
 from app.infrastructure.db.repositories.bid_device_library_repository import (
     SqlAlchemyBidDeviceLibraryRepository,
+)
+from app.infrastructure.db.repositories.bid_device_category_classification_repository import (
+    SqlAlchemyBidDeviceCategoryClassificationRepository,
 )
 from app.shared.config import get_settings
 from app.shared.exceptions import PersistenceError
@@ -169,6 +178,36 @@ async def _scenario() -> None:
             total, facts = await repository.list_facts(claimed.id, device_id, 0, 50)
             assert total == 1
             assert facts[0].fact_text == "用途：临床监护"
+
+        # 设备发布与分类任务必须处于同一事务；查询同时验证文档/设备归属边界。
+        async with sessions() as session:
+            repository = SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+            analysis = await repository.get_by_document_and_device(
+                document_id,
+                device_id,
+            )
+            total, analyses = await repository.list_by_document(
+                document_id,
+                offset=0,
+                limit=50,
+            )
+            assert analysis is not None
+            assert analysis.status is BidDeviceCategoryClassificationStatus.QUEUED
+            assert total == 1
+            assert analyses == (analysis,)
+
+        async with sessions() as session:
+            analyses = tuple(
+                (
+                    await session.scalars(
+                        select(BidDeviceCategoryClassificationAnalysisModel).where(
+                            BidDeviceCategoryClassificationAnalysisModel.device_id
+                            == device_id
+                        )
+                    )
+                ).all()
+            )
+            assert len(analyses) == 1
 
         # 模拟一次带视觉审计值的失败终态，验证显式 retry 会清理旧设备子树和
         # 视觉模型名；生产代码不会自动重跑任何历史终态任务。

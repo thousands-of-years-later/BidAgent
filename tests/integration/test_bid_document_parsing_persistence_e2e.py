@@ -80,6 +80,7 @@ from app.application.ingest_bid_document import (
 )
 from app.application.ports.bid_device_library_llm import (
     BidDeviceLibraryLLM,
+    BidDeviceLLMOutputTruncatedError,
     BidDevicePromptSource,
 )
 from app.application.ports.bid_table_vision import BidTableVision
@@ -350,6 +351,13 @@ class _ConsoleDiagnosticDeepSeekBidDeviceLibraryLLM(
         self._last_structurally_valid_message_content = None
         try:
             output = DeepSeekBidDeviceLibraryLLM._parse(response, output_type)
+        except BidDeviceLLMOutputTruncatedError:
+            # 输出截断是应用层可以通过完整来源行缩批恢复的受控信号，不属于最终契约
+            # 失败；也无需把可能很长的残缺正文再次输出到控制台。
+            _print_separator()
+            _print("LLM 输出达到长度上限")
+            _print("  状态: 将由应用层缩小事实批次后继续")
+            raise
         except ValueError:
             _print_invalid_llm_contract(response, output_type)
             raise
@@ -501,6 +509,9 @@ class _ConsoleTracingDeviceLibraryLLM:
         _print(f"  {input_summary}")
         try:
             output = await request
+        except BidDeviceLLMOutputTruncatedError:
+            _print("  输出达到上限: 保持完整来源行并缩小批次继续")
+            raise
         except Exception as error:
             _print(f"  调用失败: {type(error).__name__}: {error}")
             raise
@@ -941,6 +952,7 @@ async def _run_device_library_extraction(
                 llm=llm,
                 vision=vision,
                 prompt_batch_characters=settings.bid_device_prompt_batch_characters,
+                fact_batch_max_fields=settings.bid_device_fact_batch_max_fields,
                 stage_observer=_ConsoleBidDeviceExtractionStageObserver(),
             )
             try:

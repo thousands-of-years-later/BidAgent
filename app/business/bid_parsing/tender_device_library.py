@@ -15,7 +15,9 @@ from app.domain.document_ir import (
     DocumentBlockType,
     DocumentIR,
     DocumentPaginationKind,
+    TableLayoutKind,
 )
+from app.domain.ori_document import DocumentFormat
 
 
 SEMANTIC_HEADING_PATTERN = re.compile(
@@ -36,6 +38,11 @@ ANNEX_TABLE_HEADING_PATTERN = re.compile(r"^\s*附表")
 DEFAULT_HEADING_LEVEL = 1
 PIPE_SEPARATOR_PATTERN = re.compile(r"^:?-{3,}:?$")
 UNESCAPED_PIPE_PATTERN = re.compile(r"(?<!\\)\|")
+PDF_VISUAL_SPAN_PATTERN = re.compile(r"\b(?:rowspan|colspan)\s*=", re.IGNORECASE)
+PDF_VISUAL_EMBED_PATTERN = re.compile(
+    r"<(?:img|svg|figure|object|canvas)\b", re.IGNORECASE
+)
+PDF_HTML_TABLE_PATTERN = re.compile(r"<table\b", re.IGNORECASE)
 WHITESPACE_PATTERN = re.compile(r"\s+")
 # MinerU 对同一视觉宽单元格偶尔会生成多个仅空白位置不同的相邻 HTML 单元格。
 # 短值（如“否”“1”）在真实表格中相邻重复的概率较高，不能仅凭文本合并；长文本
@@ -192,6 +199,10 @@ class _RawGridCell:
     origin_column: int
 
 
+class TenderSourceFidelityError(ValueError):
+    """LLM 输出引用越界或未逐字来自本次输入原文。"""
+
+
 class TenderSourceFidelityValidator:
     """在 LLM 输出边界验证所有 ID 与原文连续片段，Prompt 不能替代此校验。"""
 
@@ -202,16 +213,27 @@ class TenderSourceFidelityValidator:
         sources: dict[str, str],
     ) -> None:
         if not source_ids or not set(source_ids).issubset(sources):
-            raise ValueError("device source is outside the input whitelist")
+            raise TenderSourceFidelityError(
+                "device source is outside the input whitelist"
+            )
         if not any(device_name in sources[source_id] for source_id in source_ids):
-            raise ValueError("device name must occur in a cited source")
+            raise TenderSourceFidelityError(
+                "device name must occur in a cited source"
+            )
 
     @staticmethod
     def validate_facts(facts: tuple[object, ...], sources: dict[str, str]) -> None:
+        # 事实提取调用的上游契约保证证据域已经包含目标设备参数。空数组因此不是
+        # “没有参数”的正常结论，而是模型遗漏了应提取事实，必须复用原文忠实度
+        # 的有界重试预算重新请求；保留专用异常也避免被误归类为网络或 JSON 错误。
+        if not facts:
+            raise TenderSourceFidelityError("fact output must not be empty")
         for fact in facts:
             source_ids = tuple(getattr(fact, "source_ids"))
             if not source_ids or not set(source_ids).issubset(sources):
-                raise ValueError("fact source is outside the input whitelist")
+                raise TenderSourceFidelityError(
+                    "fact source is outside the input whitelist"
+                )
             source_text = "\n".join(sources[source_id] for source_id in source_ids)
             kind = getattr(getattr(fact, "kind"), "value", getattr(fact, "kind"))
             if kind == "KEY_VALUE":
@@ -219,9 +241,13 @@ class TenderSourceFidelityValidator:
                     getattr(fact, "key_text") not in source_text
                     or getattr(fact, "value_text") not in source_text
                 ):
-                    raise ValueError("fact key/value must occur in cited source text")
+                    raise TenderSourceFidelityError(
+                        "fact key/value must occur in cited source text"
+                    )
             elif getattr(fact, "statement_text") not in source_text:
-                raise ValueError("fact statement must occur in cited source text")
+                raise TenderSourceFidelityError(
+                    "fact statement must occur in cited source text"
+                )
 
 
 class TenderSectionBodyExtractor:
@@ -918,6 +944,33 @@ class TenderCrossPageTableGrouper:
             )
 
         return normalize(left) == normalize(right)
+
+
+class TenderTableVisualRouter:
+    """仅当表格可可靠转换为文字网格时继续原有文本提取。"""
+
+    @staticmethod
+    def requires_vision(block: DocumentBlock, file_format: DocumentFormat) -> bool:
+        if block.type is not DocumentBlockType.TABLE:
+            raise ValueError("visual table routing requires a TABLE block")
+        if file_format is DocumentFormat.DOCX and block.table_layout is not TableLayoutKind.SIMPLE:
+            # 旧 DocumentIR 未记录结构时保持未知，保守地回到原表视觉路径。
+            return True
+        text = block.text.strip()
+        if not text:
+            return True
+        if file_format is DocumentFormat.PDF:
+            if PDF_VISUAL_SPAN_PATTERN.search(text) is not None:
+                return True
+            if PDF_VISUAL_EMBED_PATTERN.search(text) is not None:
+                return True
+            if len(PDF_HTML_TABLE_PATTERN.findall(text)) > 1:
+                return True
+        try:
+            TenderTableGridParser().parse(block)
+        except ValueError:
+            return True
+        return False
 
 
 class TenderTableGridParser:

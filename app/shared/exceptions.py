@@ -61,6 +61,30 @@ class ProductCategoryClassificationNotFoundError(Exception):
     """指定 Product 不存在当前分类任务。"""
 
 
+class BidDeviceCategoryClassificationConflictError(Exception):
+    """设备类别任务租约、版本或输入快照已经变化。"""
+
+
+class InvalidBidDeviceCategoryReviewError(Exception):
+    """设备类别人工复核状态、版本或类别选择不符合当前契约。"""
+
+
+class BidDeviceCategoryClassificationNotFoundError(Exception):
+    """指定设备不存在当前类别判定任务。"""
+
+
+class BidDeviceProductComplianceNotFoundError(Exception):
+    """指定设备、产品或要求不存在匹配任务。"""
+
+
+class BidDeviceProductComplianceConflictError(Exception):
+    """匹配状态、租约、输入快照或乐观锁版本已变化。"""
+
+
+class InvalidBidDeviceProductComplianceError(Exception):
+    """设备尚未归类、没有要求或人工证据不符合匹配契约。"""
+
+
 class InvalidProductScopeReviewError(Exception):
     """人工审核请求不符合当前分析状态。"""
 

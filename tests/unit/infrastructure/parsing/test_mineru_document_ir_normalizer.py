@@ -91,6 +91,24 @@ def test_normalize_preserves_titles_index_and_raw_json_mapping() -> None:
     assert index.source.source_pointer == "/pdf_info/0/para_blocks/0"
 
 
+def test_normalize_keeps_image_only_table_with_bbox_for_visual_rendering() -> None:
+    document = MinerUDocumentIRNormalizer().normalize(
+        document_id="doc-1",
+        content_list=[
+            {"type": "table", "table_body": "", "bbox": [10, 20, 900, 800], "page_idx": 0}
+        ],
+        middle_json={"pdf_info": [{"page_idx": 0, "para_blocks": []}]},
+        parser_version="official-api-v4",
+        parser_backend="pipeline",
+    )
+
+    assert len(document.pages[0].blocks) == 1
+    table = document.pages[0].blocks[0]
+    assert table.type is DocumentBlockType.TABLE
+    assert table.text == ""
+    assert table.bbox == (10.0, 20.0, 900.0, 800.0)
+
+
 def test_normalize_rejects_content_with_page_outside_middle_json() -> None:
     content_list = [{"type": "text", "text": "orphan", "page_idx": 1}]
     middle_json = {

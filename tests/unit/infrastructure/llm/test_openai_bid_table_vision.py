@@ -7,7 +7,10 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.application.ports.bid_table_vision import RenderedTenderTableImage
+from app.application.ports.bid_table_vision import (
+    RenderedTenderTableImage,
+    VisualTableImage,
+)
 from app.business.bid_parsing.tender_device_library import (
     LocatedDocumentBlock,
     TenderTableFragment,
@@ -79,6 +82,91 @@ def _response(payload: object) -> httpx.Response:
             ]
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_vision_extracts_parameters_from_images_and_validates_source() -> None:
+    captured: dict[str, object] = {}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return _response(
+            {
+                "devices": [
+                    {
+                        "device_name": "监护仪",
+                        "facts": [
+                            {
+                                "kind": "KEY_VALUE",
+                                "key_text": "心率",
+                                "value_text": "30～300 次/分",
+                                "source_block_id": "table-1",
+                                "rendered_page_number": 1,
+                                "evidence_text": "心率 30～300 次/分",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+
+    image = VisualTableImage(
+        source_block_id="table-1",
+        rendered_page_number=1,
+        original_page_number=None,
+        png_bytes=b"png-bytes",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        vision = OpenAICompatibleBidTableVision(
+            base_url="https://vision.example/v1",
+            api_key=SecretStr("secret"),
+            model="vision-model",
+            renderer=_Renderer(),
+            client=client,
+            max_retries=0,
+        )
+        output = await vision.extract_parameters((image,), known_device_name="监护仪")
+
+    assert output.devices[0].facts[0].value_text == "30～300 次/分"
+    assert "监护仪" in json.dumps(captured["messages"], ensure_ascii=False)
+    assert "30～300" not in json.dumps(captured["messages"], ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_vision_rejects_parameter_fact_from_another_image() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        return _response(
+            {
+                "devices": [
+                    {
+                        "device_name": "监护仪",
+                        "facts": [
+                            {
+                                "kind": "KEY_VALUE",
+                                "key_text": "心率",
+                                "value_text": "30～300",
+                                "source_block_id": "other-table",
+                                "rendered_page_number": 1,
+                                "evidence_text": "心率 30～300",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+
+    image = VisualTableImage("table-1", 1, 1, b"png-bytes")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        vision = OpenAICompatibleBidTableVision(
+            base_url="https://vision.example/v1",
+            api_key=SecretStr("secret"),
+            model="vision-model",
+            renderer=_Renderer(),
+            client=client,
+            max_retries=0,
+        )
+        with pytest.raises(ValueError, match="whitelist"):
+            await vision.extract_parameters((image,))
 
 
 @pytest.mark.asyncio

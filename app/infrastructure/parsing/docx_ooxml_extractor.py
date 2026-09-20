@@ -15,6 +15,7 @@ from app.domain.document_ir import (
     DocumentBlockSource,
     DocumentBlockType,
     DocumentSourceLocatorKind,
+    TableLayoutKind,
 )
 from app.domain.docx_pagination import DocxPageLine, DocxPaginationEvidence
 from app.shared.constants import (
@@ -516,12 +517,11 @@ class DocxOOXMLExtractor:
         source = self._source_for_element(element)
         if element.tag == f"{{{WORD_NAMESPACE}}}tbl":
             text = self._table_text(element)
-            if not text:
-                return None
             return DocumentBlock(
                 id=self._block_id(block_index),
                 type=DocumentBlockType.TABLE,
                 text=text,
+                table_layout=self._table_layout(element),
                 source=source,
             )
 
@@ -898,6 +898,37 @@ class DocxOOXMLExtractor:
                     f"{TABLE_ROW_BORDER}"
                 )
         return LIST_SEPARATOR.join(rows)
+
+    @staticmethod
+    def _table_layout(table: etree._Element) -> TableLayoutKind:
+        """只在原始单元格可无损映射为矩形文本网格时标记为简单表格。"""
+        row_widths: set[int] = set()
+        header_rows = 0
+        for row in table.findall("./w:tr", namespaces=NAMESPACES):
+            if row.find("./w:trPr/w:tblHeader", namespaces=NAMESPACES) is not None:
+                header_rows += 1
+            row_width = 0
+            for cell in row.findall("./w:tc", namespaces=NAMESPACES):
+                if DocxOOXMLExtractor._table_cell_grid_span(cell) > DEFAULT_TABLE_GRID_SPAN:
+                    return TableLayoutKind.COMPLEX
+                if cell.find("./w:tcPr/w:vMerge", namespaces=NAMESPACES) is not None:
+                    return TableLayoutKind.COMPLEX
+                if any(
+                    cell.find(f".//w:{element_name}", namespaces=NAMESPACES) is not None
+                    for element_name in ("tbl", "drawing", "pict", "object", "txbxContent")
+                ):
+                    return TableLayoutKind.COMPLEX
+                if TABLE_ROW_BORDER in DocxOOXMLExtractor._visible_text(cell):
+                    return TableLayoutKind.COMPLEX
+                if LIST_SEPARATOR in DocxOOXMLExtractor._visible_text(cell):
+                    return TableLayoutKind.COMPLEX
+                row_width += DEFAULT_TABLE_GRID_SPAN
+            row_width += DocxOOXMLExtractor._table_grid_edge_width(row, "gridBefore")
+            row_width += DocxOOXMLExtractor._table_grid_edge_width(row, "gridAfter")
+            row_widths.add(row_width)
+        if len(row_widths) > 1 or header_rows > 1:
+            return TableLayoutKind.COMPLEX
+        return TableLayoutKind.SIMPLE
 
     def _logical_table_row(
         self,

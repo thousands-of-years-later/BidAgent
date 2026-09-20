@@ -31,6 +31,21 @@ from app.application.classify_product_category import (
     ReviewProductCategoryClassificationHandler,
     RetryProductCategoryClassificationHandler,
 )
+from app.application.classify_bid_device_category import (
+    GetBidDeviceCategoryClassificationHandler,
+    GetBidDeviceCategoryClassificationHistoryHandler,
+    ListBidDeviceCategoryClassificationsHandler,
+    RetryBidDeviceCategoryClassificationHandler,
+    ReviewBidDeviceCategoryClassificationHandler,
+)
+from app.application.manage_bid_device_product_compliance import (
+    GetBidDeviceProductComplianceHandler,
+    GetBidDeviceProductComplianceHistoryHandler,
+    GetBidDeviceProductComplianceProductHandler,
+    RetryBidDeviceProductComplianceHandler,
+    ReviewBidDeviceProductComplianceHandler,
+    StartBidDeviceProductComplianceHandler,
+)
 from app.infrastructure.db.repositories.ori_document_repository import (
     SqlAlchemyOriDocumentRepository,
 )
@@ -51,6 +66,12 @@ from app.infrastructure.db.repositories.product_model_scope_analysis_repository 
 )
 from app.infrastructure.db.repositories.product_category_classification_repository import (
     SqlAlchemyProductCategoryClassificationRepository,
+)
+from app.infrastructure.db.repositories.bid_device_category_classification_repository import (
+    SqlAlchemyBidDeviceCategoryClassificationRepository,
+)
+from app.infrastructure.db.repositories.bid_device_product_compliance_repository import (
+    SqlAlchemyBidDeviceProductComplianceRepository,
 )
 from app.infrastructure.db.session import get_database_session
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
@@ -203,3 +224,91 @@ def get_product_category_classification_review_handler(session: AsyncSession = D
 
 def get_product_category_classification_retry_handler(session: AsyncSession = Depends(get_database_session)) -> RetryProductCategoryClassificationHandler:
     return RetryProductCategoryClassificationHandler(SqlAlchemyProductCategoryClassificationRepository(session))
+
+
+def get_bid_device_category_classification_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceCategoryClassificationHandler:
+    return GetBidDeviceCategoryClassificationHandler(
+        SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+    )
+
+
+def get_bid_device_category_classification_list_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> ListBidDeviceCategoryClassificationsHandler:
+    return ListBidDeviceCategoryClassificationsHandler(
+        SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+    )
+
+
+def get_bid_device_category_classification_history_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceCategoryClassificationHistoryHandler:
+    return GetBidDeviceCategoryClassificationHistoryHandler(
+        SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+    )
+
+
+def get_bid_device_category_classification_review_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> ReviewBidDeviceCategoryClassificationHandler:
+    return ReviewBidDeviceCategoryClassificationHandler(
+        SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+    )
+
+
+def get_bid_device_category_classification_retry_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> RetryBidDeviceCategoryClassificationHandler:
+    return RetryBidDeviceCategoryClassificationHandler(
+        SqlAlchemyBidDeviceCategoryClassificationRepository(session)
+    )
+
+
+def _product_compliance_repository(
+    session: AsyncSession,
+) -> SqlAlchemyBidDeviceProductComplianceRepository:
+    return SqlAlchemyBidDeviceProductComplianceRepository(session)
+
+
+def get_bid_device_product_compliance_start_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> StartBidDeviceProductComplianceHandler:
+    return StartBidDeviceProductComplianceHandler(_product_compliance_repository(session))
+
+
+def get_bid_device_product_compliance_query_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceProductComplianceHandler:
+    return GetBidDeviceProductComplianceHandler(_product_compliance_repository(session))
+
+
+def get_bid_device_product_compliance_product_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceProductComplianceProductHandler:
+    return GetBidDeviceProductComplianceProductHandler(
+        _product_compliance_repository(session)
+    )
+
+
+def get_bid_device_product_compliance_history_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> GetBidDeviceProductComplianceHistoryHandler:
+    return GetBidDeviceProductComplianceHistoryHandler(
+        _product_compliance_repository(session)
+    )
+
+
+def get_bid_device_product_compliance_review_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> ReviewBidDeviceProductComplianceHandler:
+    return ReviewBidDeviceProductComplianceHandler(
+        _product_compliance_repository(session)
+    )
+
+
+def get_bid_device_product_compliance_retry_handler(
+    session: AsyncSession = Depends(get_database_session),
+) -> RetryBidDeviceProductComplianceHandler:
+    return RetryBidDeviceProductComplianceHandler(_product_compliance_repository(session))

@@ -12,6 +12,8 @@ from app.business.bid_parsing.tender_device_library import (
     TenderDeviceContentSegmenter,
     TenderSectionBodyExtractor,
     TenderSectionBoundaryError,
+    TenderSourceFidelityError,
+    TenderSourceFidelityValidator,
     TenderTableGridParser,
     TenderTablePromptGridNormalizer,
     TenderTableGridSlicer,
@@ -64,6 +66,15 @@ def _document(*blocks: DocumentBlock) -> DocumentIR:
         parser_backend="test",
         pages=(DocumentPage(document_order=1, physical_page_number=1, blocks=blocks),),
     )
+
+
+def test_source_fidelity_rejects_empty_fact_output() -> None:
+    """事实证据域保证包含参数时，空输出必须进入原文忠实度重试。"""
+    with pytest.raises(TenderSourceFidelityError, match="must not be empty"):
+        TenderSourceFidelityValidator.validate_facts(
+            (),
+            {"source-1": "采样率：1000Hz"},
+        )
 
 
 def test_section_uses_bookmark_and_stops_at_next_same_semantic_unit() -> None:

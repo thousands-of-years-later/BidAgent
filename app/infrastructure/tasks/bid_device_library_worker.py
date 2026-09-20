@@ -13,7 +13,10 @@ from app.application.extract_bid_device_library import (
     RunBidDeviceLibraryExtractionHandler,
 )
 from app.application.ports.bid_device_library_llm import BidDeviceLibraryLLM
-from app.application.ports.bid_table_vision import BidTableVision
+from app.application.ports.bid_table_vision import (
+    BidTableVision,
+    TenderTableVisualImagePreparer,
+)
 from app.application.ports.bid_document_artifact_reader import BidDocumentArtifactReader
 from app.application.ports.tender_typography import TenderTypographyExtractor
 from app.infrastructure.db.repositories.bid_device_library_repository import (
@@ -33,7 +36,14 @@ from app.infrastructure.llm.openai_bid_table_vision import (
     OpenAICompatibleBidTableVision,
 )
 from app.infrastructure.parsing.pdfium_table_renderer import (
+    PdfiumIsolatedTableRenderer,
     PdfiumTenderTableRenderer,
+)
+from app.infrastructure.parsing.bid_table_visual_preparer import (
+    BidTableVisualImagePreparer,
+)
+from app.infrastructure.parsing.docx_to_pdf_converter import (
+    LibreOfficeDocxToPdfConverter,
 )
 from app.infrastructure.parsing.tender_typography import (
     FormatRoutingTenderTypographyExtractor,
@@ -43,7 +53,10 @@ from app.infrastructure.storage.bid_document_artifact_reader import (
 )
 from app.infrastructure.storage.minio_factory import build_minio_object_storage
 from app.shared.config import Settings, get_settings
-from app.shared.constants import DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS
+from app.shared.constants import (
+    DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
+    DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+)
 from app.shared.exceptions import PersistenceError
 from app.domain.bid_document import BidDocumentType
 
@@ -62,10 +75,12 @@ class BidDeviceLibraryWorker:
         typography_extractor: TenderTypographyExtractor,
         llm: BidDeviceLibraryLLM,
         vision: BidTableVision,
+        visual_image_preparer: TenderTableVisualImagePreparer | None = None,
         poll_interval_seconds: float,
         lease_seconds: float,
         heartbeat_seconds: float,
         prompt_batch_characters: int = DEFAULT_BID_DEVICE_PROMPT_BATCH_CHARACTERS,
+        fact_batch_max_fields: int = DEFAULT_BID_DEVICE_FACT_BATCH_MAX_FIELDS,
         worker_id: str | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -73,15 +88,19 @@ class BidDeviceLibraryWorker:
             raise ValueError("heartbeat must be shorter than lease")
         if prompt_batch_characters <= 0:
             raise ValueError("prompt batch character limit must be positive")
+        if fact_batch_max_fields <= 0:
+            raise ValueError("fact batch field limit must be positive")
         self._session_factory = session_factory
         self._artifact_reader = artifact_reader
         self._typography_extractor = typography_extractor
         self._llm = llm
         self._vision = vision
+        self._visual_image_preparer = visual_image_preparer
         self._poll_interval_seconds = poll_interval_seconds
         self._lease_seconds = lease_seconds
         self._heartbeat_seconds = heartbeat_seconds
         self._prompt_batch_characters = prompt_batch_characters
+        self._fact_batch_max_fields = fact_batch_max_fields
         self._worker_id = worker_id or f"bid-device-worker-{uuid4()}"
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -110,7 +129,9 @@ class BidDeviceLibraryWorker:
                     typography_extractor=self._typography_extractor,
                     llm=self._llm,
                     vision=self._vision,
+                    visual_image_preparer=self._visual_image_preparer,
                     prompt_batch_characters=self._prompt_batch_characters,
+                    fact_batch_max_fields=self._fact_batch_max_fields,
                 )
                 await handler.execute(
                     extraction.id,
@@ -204,6 +225,10 @@ def build_bid_device_library_worker(settings: Settings) -> BidDeviceLibraryWorke
     assert settings.vision_api_key is not None
     assert settings.vision_model is not None
     storage = build_minio_object_storage(settings)
+    pdf_table_renderer = PdfiumTenderTableRenderer(
+        render_dpi=settings.vision_render_dpi,
+        max_image_bytes=settings.vision_max_image_bytes,
+    )
     return BidDeviceLibraryWorker(
         session_factory=get_session_factory(),
         artifact_reader=MinioBidDocumentArtifactReader(
@@ -226,20 +251,30 @@ def build_bid_device_library_worker(settings: Settings) -> BidDeviceLibraryWorke
             base_url=settings.vision_base_url,
             api_key=settings.vision_api_key,
             model=settings.vision_model,
-            renderer=PdfiumTenderTableRenderer(
-                render_dpi=settings.vision_render_dpi,
-                max_image_bytes=settings.vision_max_image_bytes,
-            ),
+            renderer=pdf_table_renderer,
             timeout_seconds=settings.vision_timeout_seconds,
             max_retries=settings.vision_max_retries,
             retry_backoff_seconds=settings.vision_retry_backoff_seconds,
             max_output_tokens=settings.vision_max_output_tokens,
             max_images_per_request=settings.vision_max_images_per_request,
         ),
+        visual_image_preparer=BidTableVisualImagePreparer(
+            pdf_renderer=pdf_table_renderer,
+            docx_pdf_renderer=PdfiumIsolatedTableRenderer(
+                render_dpi=settings.vision_render_dpi,
+                max_image_bytes=settings.vision_max_image_bytes,
+            ),
+            converter=LibreOfficeDocxToPdfConverter(
+                executable=settings.docx_table_converter_executable,
+                timeout_seconds=settings.docx_table_conversion_timeout_seconds,
+                max_pdf_bytes=settings.docx_table_pdf_max_bytes,
+            ),
+        ),
         poll_interval_seconds=settings.bid_device_worker_poll_interval_seconds,
         lease_seconds=settings.bid_device_worker_lease_seconds,
         heartbeat_seconds=settings.bid_device_worker_heartbeat_seconds,
         prompt_batch_characters=settings.bid_device_prompt_batch_characters,
+        fact_batch_max_fields=settings.bid_device_fact_batch_max_fields,
     )
 
 

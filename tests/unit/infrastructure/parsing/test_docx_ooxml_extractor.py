@@ -8,7 +8,7 @@ from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-from app.domain.document_ir import DocumentBlockType
+from app.domain.document_ir import DocumentBlockType, TableLayoutKind
 from app.business.bid_parsing.tender_device_library import TenderTableGridParser
 from app.infrastructure.parsing.docx_ooxml_extractor import DocxOOXMLExtractor
 
@@ -269,3 +269,38 @@ def test_expands_vertical_merge_with_the_restart_cell_text() -> None:
 
     assert [cell.text for cell in grid.rows[1]] == ["血气分析仪", "检测项目"]
     assert [cell.text for cell in grid.rows[2]] == ["血气分析仪", "样本量"]
+
+
+def test_table_layout_marks_merged_table_for_visual_extraction() -> None:
+    """合并关系不能由扁平文本恢复，必须进入视觉参数提取路径。"""
+    document = Document()
+    plain = document.add_table(rows=2, cols=2)
+    plain.cell(0, 0).text = "设备"
+    plain.cell(0, 1).text = "参数"
+    plain.cell(1, 0).text = "监护仪"
+    plain.cell(1, 1).text = "心率"
+    merged = document.add_table(rows=2, cols=2)
+    merged.cell(0, 0).merge(merged.cell(0, 1)).text = "监护仪"
+    merged.cell(1, 0).text = "参数"
+    merged.cell(1, 1).text = "心率"
+
+    blocks = DocxOOXMLExtractor().extract(_save_document(document)).blocks
+
+    assert [block.table_layout for block in blocks] == [
+        TableLayoutKind.SIMPLE,
+        TableLayoutKind.COMPLEX,
+    ]
+    assert blocks[1].source.source_pointer.endswith("/w:tbl[2]")
+
+
+def test_empty_docx_table_retains_source_location() -> None:
+    """图片或绘图表格即使没有可见文字，也应能从原文定位。"""
+    document = Document()
+    document.add_table(rows=1, cols=1)
+
+    blocks = DocxOOXMLExtractor().extract(_save_document(document)).blocks
+
+    assert len(blocks) == 1
+    assert blocks[0].type is DocumentBlockType.TABLE
+    assert blocks[0].text == ""
+    assert blocks[0].source.source_pointer.endswith("/w:tbl[1]")

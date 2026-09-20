@@ -12,16 +12,20 @@ from app.application.ports.bid_device_library_llm import BidDevicePromptSource
 from app.business.bid_parsing.tender_device_library import TenderTableMarkdownSerializer
 
 
-# 提示词版本会随提取结果一同持久化。事实类提示词进一步限定 KEY_VALUE 的语义边界，
-# 因此独立升级版本，未变化的识别和判定提示词继续保留原审计版本。
+# 提示词版本会随提取结果一同持久化。文本事实 2.1 明确证据域必含参数且禁止
+# 空输出；未变化的识别和判定提示词继续保留原审计版本。
 ROOT_OBJECT_PROMPT_VERSION = "2.0"
-KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.0"
-TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.1"
+KEY_VALUE_SEMANTICS_PROMPT_VERSION = "2.1"
 HEADER_DECISION_PROMPT_VERSION = "2.2"
-# 2.3 将第二逻辑行交叉引用从三态收紧为强制二态；历史结果继续通过已持久化
-# 的 2.2 版本区分，避免相同版本号对应不同输出契约。
-SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.3"
-TABLE_FACT_BINDING_PROMPT_VERSION = "2.3"
+# 2.2 把表格设备识别输入收敛为紧凑二维单元格数组，原文不再通过 Markdown
+# 与 evidence_cells 重复发送；历史 2.1 结果继续保留原输入契约用于审计。
+TABLE_GRID_NORMALIZATION_PROMPT_VERSION = "2.2"
+# 2.4 在既有强制二态输出上删除不参与响应的 evidence_cells；历史 2.3 仍代表
+# “Markdown + 重复证据数组”的输入格式，不能与新版本共用审计版本号。
+SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION = "2.4"
+# 2.5 在 2.4 紧凑 [cell_id,text] 二维数组契约上声明证据必含参数且禁止空输出。
+TABLE_FACT_BINDING_PROMPT_VERSION = "2.5"
+TABLE_PARAMETER_VISION_PROMPT_VERSION = "1.0"
 DEVICE_PARAMETER_TITLE_PROMPT_VERSION = "1.0"
 BID_DEVICE_PROMPT_VERSIONS = {
     "identify_lines": ROOT_OBJECT_PROMPT_VERSION,
@@ -30,6 +34,7 @@ BID_DEVICE_PROMPT_VERSIONS = {
     "cross_reference": SECOND_ROW_CROSS_REFERENCE_PROMPT_VERSION,
     "table_device_keyword": TABLE_GRID_NORMALIZATION_PROMPT_VERSION,
     "table_device_vision": ROOT_OBJECT_PROMPT_VERSION,
+    "table_parameter_vision": TABLE_PARAMETER_VISION_PROMPT_VERSION,
     "table_facts": TABLE_FACT_BINDING_PROMPT_VERSION,
 }
 DEVICE_PARAMETER_PROMPT_VERSIONS = {
@@ -61,8 +66,9 @@ SEGMENT_EVIDENCE_BOUNDARY_CONTRACT = (
     + CONTROL_METADATA_EXCLUSION_CONTRACT
 )
 TABLE_EVIDENCE_BOUNDARY_CONTRACT = (
-    "唯一事实证据域是用户输入 JSON 的 evidence_cells 数组中单元格的 text 值。"
-    "table_markdown 只提供表格结构和阅读上下文，source_ids 必须引用 evidence_cells 的 cell_id。"
+    "唯一事实证据域是用户输入 JSON 的 table_rows 中每个 [cell_id,text] 的 text 值。"
+    "外层数组下标是零基逻辑行号，内层数组顺序是该行单元格阅读顺序；"
+    "source_ids 必须引用同一个 [cell_id,text] 中的 cell_id。"
     + CONTROL_METADATA_EXCLUSION_CONTRACT
 )
 KEY_VALUE_SEMANTICS_CONTRACT = (
@@ -73,6 +79,10 @@ KEY_VALUE_SEMANTICS_CONTRACT = (
     "普通描述、功能要求或完整句子必须输出 STATEMENT。"
     "key_text 和 value_text 都必须逐字符复制证据中的连续子串，"
     "保留原空格、编号和标点；无法明确拆分时输出 STATEMENT。"
+)
+REQUIRED_FACT_OUTPUT_CONTRACT = (
+    "输入证据保证包含目标设备参数，facts 不得为空；必须重新检查全部证据并至少"
+    "输出一项符合逐字原文约束的事实，不得用空数组跳过提取。"
 )
 
 IDENTIFY_OUTPUT_CONTRACT = (
@@ -93,7 +103,7 @@ SEGMENT_FACT_OUTPUT_CONTRACT = (
     '"statement_text":"原文句子或子句",'
     '"source_ids":["输入 source_id 原值"]}]}。'
     + STATEMENT_SOURCE_FIDELITY_CONTRACT
-    + '没有事实时输出 {"facts":[]}。'
+    + REQUIRED_FACT_OUTPUT_CONTRACT
     + f"{ROOT_ARRAY_PROHIBITION}。"
 )
 HEADER_OUTPUT_CONTRACT = (
@@ -136,7 +146,7 @@ TABLE_FACT_OUTPUT_CONTRACT = (
     '{"facts":[{"kind":"STATEMENT","key_text":null,"value_text":null,'
     '"statement_text":"原文句子或子句","source_ids":["输入 cell_id 原值"]}]}。'
     + STATEMENT_SOURCE_FIDELITY_CONTRACT
-    + '没有事实时输出 {"facts":[]}。'
+    + REQUIRED_FACT_OUTPUT_CONTRACT
     + f"{ROOT_ARRAY_PROHIBITION}。"
 )
 
@@ -183,7 +193,9 @@ CROSS_REFERENCE_SYSTEM_PROMPT = (
     + JSON_ONLY_SUFFIX
 )
 TABLE_DEVICE_NAME_SYSTEM_PROMPT = (
-    "你负责从已确认包含具体参数的 Markdown 表格中逐字识别具体医疗设备名称。"
+    "你负责从已确认包含具体参数的 table_rows 二维表格中逐字识别具体医疗设备名称。"
+    "table_rows 外层数组下标是零基逻辑行号，每个单元格严格为 [cell_id,text]；"
+    "source_cell_ids 只能引用实际包含设备名的 cell_id。"
     "不得把参数名、品牌、型号、序号或上位类别猜成设备名。任意连续三条逻辑数据行"
     "最多选择一个设备名；不确定时返回空数组。"
     + TABLE_DEVICE_NAME_OUTPUT_CONTRACT
@@ -191,12 +203,14 @@ TABLE_DEVICE_NAME_SYSTEM_PROMPT = (
 )
 TABLE_DEVICE_CELL_SYSTEM_PROMPT = (
     "你只负责从已经确定包含“设备名称”关键词的单个表格单元格中识别具体医疗设备名。"
+    "用户输入 JSON 的 cells 数组中每项严格为 [cell_id,text]，输出 cell_id 必须逐字复制"
+    "对应输入 ID，设备名必须从同一项 text 中逐字复制。"
     "每个格彼此独立，不得利用其他表格内容、外部知识或控制字段补全名称。"
     + TABLE_DEVICE_CELL_OUTPUT_CONTRACT
     + JSON_ONLY_SUFFIX
 )
 TABLE_FACT_SYSTEM_PROMPT = (
-    "你负责从已按目标设备截断的 Markdown 参数表中提取该设备的用途、场景、对象或参数。"
+    "你负责从已按目标设备截断的 table_rows 表中提取该设备的用途、场景、对象或参数。"
     "目标设备与当前表格切片的归属已经由程序确定；即使设备名称单元格为空，只要其他"
     "证据单元格包含具体参数，仍须提取，不得要求目标设备名再次出现在表格证据中。"
     "复制带编号的参数条目时，不得删除条目前导编号，不得把“5.7”改成“.7”，也不得"
@@ -288,27 +302,34 @@ def build_cross_reference_prompt(cells: tuple[TenderTableCell, ...]) -> str:
         {
             "control": {"operation": "detect_cross_reference"},
             "table_markdown": TenderTableMarkdownSerializer().serialize(grid),
-            "evidence_cells": _evidence_cells(grid),
         }
     )
 
 
-def _evidence_cells(grid: TenderTableGrid) -> list[dict[str, object]]:
+def _compact_table_rows(grid: TenderTableGrid) -> list[list[list[str]]]:
+    """用数组位置表达行列，使原文和来源 ID 都只序列化一次。"""
+    if not grid.rows:
+        # 保持原 Markdown 序列化器的异常边界，禁止空证据形成一次远程请求。
+        raise ValueError("cannot serialize an empty table")
     return [
-        {
-            "cell_id": cell.cell_id,
-            "row_index": cell.row,
-            "column_index": cell.column,
-            "text": cell.text,
-        }
+        [[cell.cell_id, cell.text] for cell in row]
         for row in grid.rows
-        for cell in row
     ]
 
 
 def _prompt_table_grid(grid: TenderTableGrid) -> TenderTableGrid:
-    """让 Markdown 与证据白名单使用同一去重投影，防止两者内容或 ID 漂移。"""
+    """所有表格 Prompt 共用同一只读去重投影，底层来源网格保持不变。"""
     return TenderTablePromptGridNormalizer().normalize(grid)
+
+
+def table_prompt_cells(grid: TenderTableGrid) -> dict[str, TenderTableCell]:
+    """返回实际外发单元格白名单，供适配器按同一投影校验 LLM 来源 ID。"""
+    prompt_grid = _prompt_table_grid(grid)
+    return {
+        cell.cell_id: cell
+        for row in prompt_grid.rows
+        for cell in row
+    }
 
 
 def build_table_device_name_prompt(grid: TenderTableGrid) -> str:
@@ -316,8 +337,7 @@ def build_table_device_name_prompt(grid: TenderTableGrid) -> str:
     return _dump(
         {
             "control": {"operation": "identify_device_names"},
-            "table_markdown": TenderTableMarkdownSerializer().serialize(prompt_grid),
-            "evidence_cells": _evidence_cells(prompt_grid),
+            "table_rows": _compact_table_rows(prompt_grid),
         }
     )
 
@@ -331,10 +351,7 @@ def build_table_device_cell_prompt(
             "control": {
                 "operation": "identify_device_names_from_keyword_cells"
             },
-            "evidence_cells": [
-                {"cell_id": cell.cell_id, "text": cell.text}
-                for cell in cells
-            ],
+            "cells": [[cell.cell_id, cell.text] for cell in cells],
         }
     )
 
@@ -348,7 +365,6 @@ def build_table_fact_prompt(device_name: str, grid: TenderTableGrid) -> str:
                 "target_device_name": device_name,
                 "target_binding_confirmed": True,
             },
-            "table_markdown": TenderTableMarkdownSerializer().serialize(prompt_grid),
-            "evidence_cells": _evidence_cells(prompt_grid),
+            "table_rows": _compact_table_rows(prompt_grid),
         }
     )

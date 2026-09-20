@@ -6,8 +6,16 @@ from typing import BinaryIO
 from PIL import Image
 import pypdfium2 as pdfium
 
-from app.application.ports.bid_table_vision import RenderedTenderTableImage
-from app.business.bid_parsing.tender_device_library import TenderTableGroup
+from app.application.ports.bid_table_vision import (
+    RenderedTenderTableImage,
+    TableVisualRenderError,
+    VisualTableImage,
+)
+from app.business.bid_parsing.tender_device_library import (
+    LocatedDocumentBlock,
+    TenderTableGroup,
+)
+from app.domain.document_ir import DocumentBlock
 from app.shared.constants import (
     DEFAULT_VISION_MAX_IMAGE_BYTES,
     DEFAULT_VISION_RENDER_DPI,
@@ -42,11 +50,11 @@ class PdfiumTenderTableRenderer:
         stream.seek(0)
         source = stream.read()
         if not isinstance(source, bytes) or not source:
-            raise ValueError("source PDF must not be empty")
+            raise TableVisualRenderError("source PDF must not be empty")
         try:
             document = pdfium.PdfDocument(source)
         except Exception as error:
-            raise ValueError("source PDF cannot be rendered") from error
+            raise TableVisualRenderError("source PDF cannot be rendered") from error
         try:
             rendered = tuple(
                 self._render_fragment(document, fragment)
@@ -58,9 +66,46 @@ class PdfiumTenderTableRenderer:
 
     def _render_fragment(self, document, fragment) -> RenderedTenderTableImage:
         page_number = fragment.physical_page_number
+        content = self._render_crop(document, fragment.block, page_number)
+        return RenderedTenderTableImage(
+            source_block_id=fragment.block.id,
+            physical_page_number=page_number,
+            source_row_count=len(fragment.grid.rows),
+            png_bytes=content,
+        )
+
+    def render_visual_block(
+        self, stream: BinaryIO, located: LocatedDocumentBlock
+    ) -> VisualTableImage:
+        """直接按原页 bbox 裁剪复杂表格，不依赖可解析的文本网格。"""
+        stream.seek(0)
+        source = stream.read()
+        if not isinstance(source, bytes) or not source:
+            raise TableVisualRenderError("source PDF must not be empty")
+        try:
+            document = pdfium.PdfDocument(source)
+        except Exception as error:
+            raise TableVisualRenderError("source PDF cannot be rendered") from error
+        try:
+            content = self._render_crop(
+                document, located.block, located.physical_page_number
+            )
+        finally:
+            document.close()
+        assert located.physical_page_number is not None
+        return VisualTableImage(
+            source_block_id=located.block.id,
+            rendered_page_number=located.physical_page_number,
+            original_page_number=located.physical_page_number,
+            png_bytes=content,
+        )
+
+    def _render_crop(
+        self, document, block: DocumentBlock, page_number: int | None
+    ) -> bytes:
         if page_number is None or page_number < 1 or page_number > len(document):
             raise ValueError("table page number is outside source PDF")
-        bbox = fragment.block.bbox
+        bbox = block.bbox
         if bbox is None:
             raise ValueError("table bbox is required for vision rendering")
         left, top, right, bottom = (float(value) for value in bbox)
@@ -97,6 +142,8 @@ class PdfiumTenderTableRenderer:
             destination = BytesIO()
             crop.save(destination, format="PNG", optimize=True)
             content = destination.getvalue()
+        except Exception as error:
+            raise TableVisualRenderError("table image rendering failed") from error
         finally:
             if crop is not None:
                 crop.close()
@@ -106,10 +153,65 @@ class PdfiumTenderTableRenderer:
                 bitmap.close()
             page.close()
         if len(content) > self._max_image_bytes:
-            raise ValueError("rendered table image exceeds configured size limit")
-        return RenderedTenderTableImage(
-            source_block_id=fragment.block.id,
-            physical_page_number=page_number,
-            source_row_count=len(fragment.grid.rows),
-            png_bytes=content,
-        )
+            raise TableVisualRenderError("rendered table image exceeds configured size limit")
+        return content
+
+
+class PdfiumIsolatedTableRenderer:
+    """把只含一张 DOCX 表格的临时 PDF 全部页面渲染为 PNG。"""
+
+    def __init__(
+        self,
+        *,
+        render_dpi: int = DEFAULT_VISION_RENDER_DPI,
+        max_image_bytes: int = DEFAULT_VISION_MAX_IMAGE_BYTES,
+    ) -> None:
+        if render_dpi <= 0 or max_image_bytes <= 0:
+            raise ValueError("vision render limits must be positive")
+        self._scale = render_dpi / PDF_POINTS_PER_INCH
+        self._max_image_bytes = max_image_bytes
+
+    def render(self, pdf_bytes: bytes, *, source_block_id: str) -> tuple[VisualTableImage, ...]:
+        if not pdf_bytes:
+            raise TableVisualRenderError("isolated table PDF must not be empty")
+        if not source_block_id:
+            raise ValueError("source block is required")
+        try:
+            document = pdfium.PdfDocument(pdf_bytes)
+        except Exception as error:
+            raise TableVisualRenderError("isolated table PDF cannot be rendered") from error
+        try:
+            if len(document) == 0:
+                raise TableVisualRenderError("isolated table PDF contains no page")
+            images: list[VisualTableImage] = []
+            for page_index in range(len(document)):
+                page = document[page_index]
+                bitmap = None
+                image = None
+                try:
+                    bitmap = page.render(scale=self._scale)
+                    image = bitmap.to_pil()
+                    destination = BytesIO()
+                    image.save(destination, format="PNG", optimize=True)
+                    content = destination.getvalue()
+                except Exception as error:
+                    raise TableVisualRenderError("isolated table page rendering failed") from error
+                finally:
+                    if image is not None:
+                        image.close()
+                    if bitmap is not None:
+                        bitmap.close()
+                    page.close()
+                if len(content) > self._max_image_bytes:
+                    raise TableVisualRenderError("rendered table image exceeds configured size limit")
+                images.append(
+                    VisualTableImage(
+                        source_block_id=source_block_id,
+                        rendered_page_number=page_index + 1,
+                        original_page_number=None,
+                        png_bytes=content,
+                    )
+                )
+            return tuple(images)
+        finally:
+            document.close()
